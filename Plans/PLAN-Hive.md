@@ -207,7 +207,7 @@ From Data's review (2026-11-29):
   - LoRA is available only through the C# API: `ModelRegistry.SetAdapterAsync` takes one adapter per base model (`ModelRegistry.cs:131-162`). `ModelRef.Adapters` maps onto it, and the request schema gains an adapter field. "Chat model plus topic LoRA" is one resident model with its adapter.
   - Tool-enabled requests do not stream (`AiApiRouter.cs:388`).
   - The browser runs a SharedWorker by default (`AiWorkerClient.cs:33-90`): one server and one resident model for all tabs. **The hive peer is that worker, never a tab**, or two tabs become two peers fighting one GPU.
-- **To settle between Data and Tuvok:** SpawnDev.AI's `ModelRegistry` and residency table versus ML's `ModelResidency`. The managed mode should sit on ML's leases rather than keep a second residency system.
+- **Residency is settled (Data, 2026-11-29).** SpawnDev.AI already registers its kinds with ML's `ModelResidency` (per-kind LRU and budget, `AiWorkerServer.cs:499-522`). The managed mode is a planner-owned lease or pin on that, not a second system. Data and Tuvok settle the details when M1 starts.
 
 ### SpawnGen (Lore, `L:\Projects\SpawnGen\src`; reviewed by Lore 2026-11-29)
 
@@ -307,7 +307,7 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 ## Open questions
 
 1. **The P2P baseline.** Corrected count (Data): `P2PLogicTests` (Demo.Shared) has 158 test methods, and `DemoConsole/P2PTests` has 76, including 14 real-WebRTC tests, plus one browser popup test. All desktop P2P classes are commented out of the runner ("P2P backend ON HOLD", `DemoConsole Program.cs:261-271`), and `LocalTrackerFixture` is disabled. The last functional P2P change was 2026-11-08. Data runs the baseline on ILGPU 5.4.57 and WebTorrent 4.2.8 after the 5.4.58 release gate.
-2. **P2P's published packages.** SpawnDev.ILGPU.P2P is on nuget.org (4.9.4 stable, up to 4.9.5-rc.7) with the security flaws listed above. Whether to deprecate or warn on those versions is TJ's call.
+2. **P2P's published packages.** SpawnDev.ILGPU.P2P is on nuget.org (4.9.4 stable, up to 4.9.5-rc.7) with the security flaws listed above. Data and Seven both recommend a README and package-description note, plus nuget.org deprecation of 4.9.4 and 4.9.5-rc.7 with a message pointing at the Swarm rewrite. Anyone relying on InviteOnly/KnownOnly for isolation has none. Data does it on TJ's yes.
 3. **Where SpawnDev.Swarm lives.** P2P (in the ILGPU repo) and Hive both depend on it, and it depends on neither, so it needs to be its own package. It could be its own repo, or a second package in the Hive repo.
 4. **Ownership split** (Data's proposal, waiting for TJ):
    - **Seven:** SpawnDev.Swarm and Hive.
