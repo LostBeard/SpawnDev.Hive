@@ -240,6 +240,16 @@ Rule: **local branches stay sequential, and remote slices run in parallel**, one
 
 A cached result is reused only on the same backend.
 
+**Built (Lore, SpawnGen main, "The cross-peer content key for SpawnDev.Hive"; suite 3578/0/3).**
+- **API:** `executor.ContentKey(graph, nodeId, backend, identity: ModelIdentity.Of, settings)` returns 64 hex characters, or null for "don't share" (an always-run node, or a value with no text form).
+- **What the key covers:** SHA-256 over the node type, its values (coerced as the cache signature does), its upstream keys, the backend at the root, the run settings, and the resolved model identities (`kind:repo/file` as each resolves on that peer).
+- **Node ids never enter the key,** so another peer's prompt doing the same work gets the same key. Red-checked: with ids mixed in, a renumbered prompt stops matching.
+- **Must be fixed before results are shared across peers:**
+  - Hosted files are not pinned to an HF revision.
+  - Local files are keyed by folder and name only.
+
+  Two peers can therefore hold different weights under the same key, and a reused result would then be silently wrong. The identity has to be content-based: the HF LFS sha256 for hosted files, and a content hash computed once and cached for local files. Reuse within one peer is unaffected.
+
 **Also needed:**
 - Input files: LoadImage and Painter read the input store, so the peer needs those bytes.
 - Outputs: Save and Preview write through the running device's `Results` service, so results route back to the requester.
