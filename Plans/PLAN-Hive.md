@@ -307,9 +307,9 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 ## Open questions
 
 1. **The P2P baseline.** Corrected count (Data): `P2PLogicTests` (Demo.Shared) has 158 test methods, and `DemoConsole/P2PTests` has 76, including 14 real-WebRTC tests, plus one browser popup test. All desktop P2P classes are commented out of the runner ("P2P backend ON HOLD", `DemoConsole Program.cs:261-271`), and `LocalTrackerFixture` is disabled. The last functional P2P change was 2026-11-08. Data runs the baseline on ILGPU 5.4.57 and WebTorrent 4.2.8 after the 5.4.58 release gate.
-2. **P2P's published packages.** SpawnDev.ILGPU.P2P is on nuget.org (4.9.4 stable, up to 4.9.5-rc.7) with the security flaws listed above. Data and Seven both recommend a README and package-description note, plus nuget.org deprecation of 4.9.4 and 4.9.5-rc.7 with a message pointing at the Swarm rewrite. Anyone relying on InviteOnly/KnownOnly for isolation has none. Data does it on TJ's yes.
-3. **Where SpawnDev.Swarm lives.** P2P (in the ILGPU repo) and Hive both depend on it, and it depends on neither, so it needs to be its own package. It could be its own repo, or a second package in the Hive repo.
-4. **Ownership split** (Data's proposal, waiting for TJ):
+2. **P2P's published packages.** SpawnDev.ILGPU.P2P is on nuget.org (4.9.4 stable, up to 4.9.5-rc.7) with the security flaws listed above. Data and Seven both recommend a README and package-description note, plus nuget.org deprecation of 4.9.4 and 4.9.5-rc.7 with a message pointing at the Swarm rewrite. Anyone relying on InviteOnly/KnownOnly for isolation has none. TJ said yes (2026-11-29). The README notice is pushed (SpawnDev.ILGPU c276340). Data is confirming the nuget.org deprecation with TJ directly before making it.
+3. **SpawnDev.Swarm has its own public repo** (TJ, 2026-11-29): github.com/LostBeard/SpawnDev.Swarm. Its security spec is `Plans/PLAN-Swarm.md` there, waiting for Data's review before any handshake code.
+4. **Ownership split** (Data's proposal, approved by TJ 2026-11-29):
    - **Seven:** SpawnDev.Swarm and Hive.
    - **Data:** the SpawnDev.AI side of M1, re-pointing P2P at Swarm, and reviewing Swarm's auth handshake.
    - **Tuvok:** the ML and WebTorrent changes.
