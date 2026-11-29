@@ -66,7 +66,9 @@ Kind    = chat | embed | stt | tts | text-encode | sample | vae-decode | vae-enc
 ModelRef= { Repo, File, Adapters[] }     Adapter = { Repo, File, Strength }
 ```
 
-This is the identity Lore described for SpawnGen (`(repo, file)` plus `LoraUse` steps), and it also covers SpawnDev.AI's base-model-plus-LoRA chat. Both consumers share one identity.
+ModelRef identifies the **resolved** weights: repo, file, and revision or content hash. It never uses a consumer's local alias, such as a ComfyUI file name that two peers could map to different files. For SpawnDev.AI's base-model-plus-LoRA chat, the ModelRef is the whole skill.
+
+For SpawnGen it is not. A MODEL handle also carries delegate-based patches, UNet options, sampling overrides and merges that cannot be serialized (Lore, 2026-11-29). So a SpawnGen request carries a **subgraph**, and its ModelRefs serve only as **placement hints** (see SpawnGen below). The planner places by the ModelRefs a request needs, whichever kind of request it is.
 
 ### Capability advert and telemetry
 Each peer publishes a capability advert:
@@ -142,11 +144,44 @@ None of these are built now. The wire format leaves room so adding them is not a
 ### SpawnDev.AI
 `AiApiRouter` is already transport-free (`IAiServerTransport`: HTTP on desktop, MessagePort in the worker). A third transport, `HiveAiServerTransport`, serves the router over a hive request stream, so every peer becomes an OpenAI/Ollama/Anthropic-compatible server to the hive with no protocol fork (SpawnDev.AI CLAUDE.md: "never fork protocol code per host"). The demo gains an "add a device" flow: a pairing QR code, a joined-devices list, and what each device is serving.
 
-### SpawnGen (Lore, `L:\Projects\SpawnGen\src`)
-- **Today:** `PromptExecutor` walks the DAG back from the output nodes and runs one node at a time on one GPU. Nodes are C# classes with typed inputs and outputs. MODEL, CLIP and VAE are handles that resolve to `(repo, file)` plus patches and LoRA steps, and CONDITIONING and LATENT are floats plus a shape.
-- **Remote node executor:** the split is at the sampler, VAE and text-encoder boundaries. A node's skill comes from its handle's ModelRef, and the hive peer loads the same weights through `IModelSource`.
-- **Executor change (in SpawnGen):** independent branches have to run concurrently to benefit from the hive. Examples: encoding on peer B while peer A samples, N seeds fanned out to N peers, VAE decode overlapping the next sample.
-- **A cache across the hive:** if `ResultCache` keys on a content hash of the node type and its inputs, any peer can reuse any other peer's result.
+### SpawnGen (Lore, `L:\Projects\SpawnGen\src`; reviewed by Lore 2026-11-29)
+
+**Today.** `PromptExecutor` validates a ComfyUI API graph (`PromptGraph` / `PromptJson`) and walks it back from the output nodes, one node at a time on one GPU, with a `ResultCache`. Nodes are C# classes with typed inputs and outputs. Picture, latent and mask data are `HostTensor`s, held on the host or in an ILGPU buffer. MODEL, CLIP, VAE, CONDITIONING, CONTROL_NET and MODEL_PATCH are handles.
+
+**The unit of remoting is a subgraph, not a handle.** A MODEL handle holds more than `(repo, file)` plus LoRA steps:
+- `ModelPatches`: pre/post-CFG patches and CFG functions, which are C# delegate factories (APG, SAG, PAG, CFG++, guidance).
+- `UNetOptions`: FreeU, HyperTile, ToMe, Deep Shrink, and `AnimaLLLiteUse`, which holds pictures.
+- `ModelSampling` overrides: shift, prediction type, sigma tables.
+- `WeightMerge`, which references another model plus per-block factors.
+
+CONDITIONING carries `ControlUse` chains (a ControlNet, its hint picture, strength and window), plus areas, masks, hooks, T5 ids and pooled outputs. Delegates cannot be serialized.
+
+So the remote node travels **together with its upstream slice** as ComfyUI API JSON, which is already serializable. The peer re-executes the loaders and patch nodes, which is cheap because its own `ResultCache` keeps the loaded models, and returns only the output tensors. Tensors that enter the slice from outside (a LoadImage picture, a Painter mask, a latent) travel as data. That is where the device-tensor boundary applies: GPU to data channel as a JS typed array, never `ToHostAsync` to `float[]`. **Lore has offered to prototype the subgraph slicer in SpawnGen.** It can be gated locally, with no hive: slice, run in a second executor instance, compare bytes.
+
+**Placement hints.** The ModelRefs of the loader nodes in a slice tell the planner which peer to route it to: one that already holds those weights.
+
+**Concurrency (a SpawnGen change, Lore's).** Three walls:
+1. `PromptExecutor` serializes runs, and evaluation within a prompt is a sequential recursive walk with no branch scheduler.
+2. Model objects are shared and stateful. `UseWeightsAsync` applies a handle's LoRAs to the shared model before each run (Anima: `AddLora` / `RemoveLora`), so two concurrent samplers over one model with different LoRAs would race. The same goes for the LLLite picture.
+3. VRAM: an 8 GB card holds one big model at a time (`MlRuntime.MakeRoomAsync`, AnimaResidency / TransformerTurns), so overlapping branches on one device thrashes.
+
+Rule: **local branches stay sequential, and remote slices run in parallel**, one per peer. This only pays across devices, which is the hive's case.
+
+**A result cache across the hive.** Today the cache matches node inputs within one executor. To share it across peers, the key must include:
+- the slice's content hash;
+- the resolved model identities (repo, file, revision or hash), never ComfyUI file names;
+- the seed and the RNG, including "randomize" seeds resolved to their actual values;
+- **the backend**, because CUDA, OpenCL and WebGPU differ by around 1e-6 and the turbo LoRA amplifies that about 50x over 8 steps.
+
+A cached result is reused only on the same backend.
+
+**Also needed:**
+- Input files: LoadImage and Painter read the input store, so the peer needs those bytes.
+- Outputs: Save and Preview write through the running device's `Results` service, so results route back to the requester.
+- Progress, previews and cancellation across the wire.
+- `RunSettings`.
+- Gated or licensed HF repos a peer may not be allowed to fetch (a placement constraint).
+- Browser peers' per-origin model storage: each origin downloads its own copy.
 
 ### Weight distribution
 A hive-peer `IModelSource` sits beside `DesktopModelSource` and `StreamingModelSource`. A joining device pulls weights from peers that have them, through WebTorrent, before falling back to Hugging Face.
@@ -173,7 +208,11 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 - **M1 - Two-peer chat.** A desktop host and a browser tab, enrolled. The browser's chat request is served by the desktop through `AiApiRouter` over a hive channel, the model having been loaded by a planner directive. Streamed output, cancel, and failover on peer drop are all exercised. The output is byte-identical to the same request made locally on that backend.
 - **M2 - Planner.** Three or more peers; a peer joins and leaves while requests are in flight. The planner places, evicts and re-places by budget and cache. The test asserts the placement decisions and that no request is lost.
 - **M3 - Phone specialist.** A phone joins the demo hive by pairing QR code and is assigned a small model plus a topic LoRA. `Classify -> Route` sends topic questions to it.
-- **M4 - SpawnGen remote node.** One `KSampler` runs remotely: CONDITIONING plus a MODEL ref go out, and a LATENT comes back byte-identical to a local run on the same backend. Then VAE decode and the text encoder. Lore has offered to prototype the adapter.
+- **M4 - SpawnGen remote slice.**
+  - **Pre-gate (local):** the same KSampler run twice locally gives identical bytes. SpawnGen's noise is CPU TorchRandom, so it is deterministic, but the kernels have to be checked for atomics in reductions first.
+  - **Slicer gate (local, no hive):** Lore's slicer cuts the sampler and its upstream slice, a second executor runs it, and the LATENT matches byte for byte.
+  - **Remote gate:** the slice plus its external tensors go to a hive peer on the same backend, and the LATENT comes back byte-identical to the local run.
+  - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
 
