@@ -249,6 +249,10 @@ A cached result is reused only on the same backend.
   - Local files are keyed by folder and name only.
 
   Two peers can therefore hold different weights under the same key, and a reused result would then be silently wrong. The identity has to be content-based: the HF LFS sha256 for hosted files, and a content hash computed once and cached for local files. Reuse within one peer is unaffected.
+- **Content ids, status (Lore, 2026-11-29):**
+  - **Local files: done** (SpawnGen main, "Content ids for local model files"). `DesktopModelSource.GetContentIdAsync` returns a models-folder file's sha256, hashed once and remembered by path|size|mtime.
+  - **Sharing API:** `ModelIdentity.ForSharingAsync(graph, source.GetContentIdAsync)` returns the identity function for `ContentKey`, or null when any named model has no content id. Null means no sharing, and the API enforces that.
+  - **Hosted files: Tuvok, after ML 5.8.42.** The mirror index gains sha256s, and the downloader records the host's claimed sha256 plus the resolved commit. The R2 mirror's ETags are MD5s and `main` can move, so neither can serve as the id. Until then hosted files return null, so nothing hosted is shared across peers.
 
 **Also needed:**
 - Input files: LoadImage and Painter read the input store, so the peer needs those bytes.
