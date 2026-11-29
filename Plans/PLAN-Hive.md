@@ -276,7 +276,7 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 - **M2 - Planner.** Three or more peers; a peer joins and leaves while requests are in flight. The planner places, evicts and re-places by budget and cache. The test asserts the placement decisions and that no request is lost.
 - **M3 - Phone specialist.** A phone joins the demo hive by pairing QR code and is assigned a small model plus a topic LoRA. `Classify -> Route` sends topic questions to it.
 - **M4 - SpawnGen remote slice.**
-  - **Pre-gate (local):** the same KSampler run twice locally gives identical bytes. SpawnGen's noise is CPU TorchRandom, so it is deterministic, but the kernels have to be checked for atomics in reductions first.
+  - **Pre-gate (local):** the same KSampler run twice locally gives identical bytes. SpawnGen's noise is CPU TorchRandom, so it is deterministic, but the kernels have to be checked for atomics in reductions first. **PASSED 2026-11-29 (Lore, RX 590, OpenCL):** the same Anima KSampler graph on two executors and on a fresh runtime gives byte-identical latents (0 of 65,536 bytes differ). Red check: a different seed makes 59,863 differ.
   - **Slicer gate (local, no hive):** Lore's slicer cuts the sampler and its upstream slice, a second executor runs it, and the LATENT matches byte for byte.
   - **Remote gate:** the slice plus its external tensors go to a hive peer on the same backend, and the LATENT comes back byte-identical to the local run.
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
