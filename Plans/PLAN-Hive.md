@@ -208,6 +208,25 @@ From Data's review (2026-11-29):
   - Tool-enabled requests do not stream (`AiApiRouter.cs:388`).
   - The browser runs a SharedWorker by default (`AiWorkerClient.cs:33-90`): one server and one resident model for all tabs. **The hive peer is that worker, never a tab**, or two tabs become two peers fighting one GPU.
 - **Residency is settled (Data, 2026-11-29).** SpawnDev.AI already registers its kinds with ML's `ModelResidency` (per-kind LRU and budget, `AiWorkerServer.cs:499-522`). The managed mode is a planner-owned lease or pin on that, not a second system. Data and Tuvok settle the details when M1 starts.
+- **M1 status (Data, 2026-11-29): the SpawnDev.AI side is done** (SpawnDev.AI 88914ed + 608dfef, hive-test 58/58 on CUDA, red-checked).
+  - Managed residency: an unassigned model gets 409 `{error: model_not_assigned, model, assigned}`; draining gives 503 + Retry-After.
+  - Directives Load/Pin/Unpin/Unload/Drain/State, also as transport-free routes under `/ai/hive/`.
+  - Per-model telemetry in `/ai/hive/state`: EWMA (alpha 0.3) prefill and decode tok/s, TTFT, completed count, queue depth, resident bytes. The first pass after a load is not averaged (kernel compile).
+  - A request `adapter` field on all three protocols; a mismatch is a 409 in managed mode and a 400 in on-demand mode, never a silent swap.
+- **The hive request/stream contract (agreed by Seven and Data, 2026-11-29):**
+  - **Envelope:** after the Swarm handshake, every message is `Envelope { Type u16, MsgId 16 bytes, Seq u64 per channel, Payload }` in Swarm's canonical encoding.
+  - **Request** (client to peer): `{ RequestId 16 bytes, Method, Path, Body }`. The body is the same UTF-8 JSON the HTTP host would get.
+  - **Frame** (peer to client): `{ RequestId, FrameSeq u32, Frame }`, where `Frame` is the UTF-8 of `AiWireFrame.ToJson()`. JSON is fine here because frames are direct-link (DTLS) and never signed or persisted. `AiWireFrame` gains an optional `h` headers map, so a 503 drain carries Retry-After across the hive. The terminal frame is the end or error kind.
+  - **Cancel** (client to peer): `{ RequestId }`, which trips that request's `Aborted`.
+  - **Channels:** Request, Cancel and control go on `swarm-ctl`. A frame over 16 KiB goes on `swarm-bulk`, otherwise `swarm-ctl`. Ordering is per request via `FrameSeq`, so cross-channel order is never needed.
+  - **Server side (Data):** `HiveAiServerTransport` is built by a factory `(RequestId, Func<uint frameSeq, ReadOnlyMemory<byte> frame, CancellationToken, Task> send, CancellationToken aborted)`. The transport owns `FrameSeq`. `send` is awaitable and honours Swarm's flow control (`bufferedAmount`), so a slow reader backs up into the generator instead of buffering frames.
+  - **Client side (Data):** `HiveAiClient` sends a Request, reorders frames by `FrameSeq`, and gives the same callbacks `AiWorkerClient` does. Cancel goes out on dispose or on the token.
+  - **Data's gate,** first over an in-memory pipe that delivers frames out of order across two channels:
+    - output identical to a direct router call;
+    - out-of-order frames reassembled;
+    - Cancel trips `Aborted` and frees the decode;
+    - a channel close fails the request.
+  - **Images:** OpenAI `b64_json` frames are large JSON strings and travel on `swarm-bulk` for now. Binary artifacts through the artifact store come later (Rule 4: bulk data should not round-trip through JSON).
 
 ### SpawnGen (Lore, `L:\Projects\SpawnGen\src`; reviewed by Lore 2026-11-29)
 
