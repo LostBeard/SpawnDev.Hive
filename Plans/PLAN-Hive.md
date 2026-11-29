@@ -304,6 +304,8 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 | SpawnDev.ILGPU.ML (Tuvok) | `GenerationStats` on `GenerationResult`; steps/s on diffusion progress callbacks | M2 |
 | SpawnDev.ILGPU.ML (Tuvok) | "Would this fit" query using expected bytes from manifests; `OpfsModelCache.ListAsync` if missing | M2 |
 | SpawnDev.ILGPU.ML (Tuvok) | Same-device speculative decoding (before any cross-device attempt) | M5 |
+| SpawnDev.ILGPU.ML (Tuvok) | `IModelSource.GetContentIdAsync(repo, file)` (default null): the HF LFS sha256, which `HuggingFaceClient` already parses from the listing. Asked by Lore | M4 (cross-peer cache) |
+| SpawnGen (Lore) | Content-based `ModelIdentity`: LFS sha256 for hosted files, a cached content hash for local ones. `ContentKey` returns null whenever any model id is unknown, so the API enforces "no sharing until ready". Marked SAME-PEER ONLY until then | M4 (cross-peer cache) |
 | SpawnDev.WebTorrent (Tuvok) | Private swarm and peer allow-list: push (repo, file) only to enrolled peers | M6 |
 | SpawnDev.Swarm (Seven, new) | Lifted leaves plus the new handshake, replay protection, verified registry, role-checked handlers, term-and-lease coordination and flow control; Data reviews the auth handshake before anything builds on it | M0 |
 | SpawnDev.ILGPU P2P (Data) | Re-pointed at SpawnDev.Swarm | M0 |
