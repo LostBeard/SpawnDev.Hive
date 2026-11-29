@@ -47,11 +47,44 @@ Consumers: SpawnDev.AI (IAiServerTransport over a hive channel), SpawnGen (remot
 - **SpawnDev.Hive** has no ML reference either. Skills are typed contracts, and hosts plug them in. That keeps the planner and router testable with real peers running fast skills, and lets non-ML work use the hive later.
 - **SpawnDev.Hive.ML** is the ML adapter layer. Whether it lives in the Hive repo or in ML is an open question (see the end).
 
-### What moves from P2P to SpawnDev.Swarm
+### What SpawnDev.Swarm takes from P2P (Data's code review, 2026-11-29)
 
-`SwarmIdentity`, `KeyRegistry`, `RoleAssignment`, `SwarmPolicy`, `P2PSwarmCoordinator` (transfer, election, kick/block, RBAC checks), the scoring half of `P2PDispatcher`, `P2PBufferTransfer` (chunked transfer), `P2PBinaryFrame`, and the peer message queue in `P2PTransport`. All of them come with their tests.
+**Lift these leaves:**
+- `SwarmIdentity.cs` (with `KeyRegistry` and `RoleAssignment`). It depends on SpawnJS.Cryptography plus one `HardwareKeyProvider` link.
+- `SwarmPolicy`, minus `MaxTflops`, which is a compute field.
+- `PeerMessageQueue` (`P2PTransport.cs:682-749`), a generic `Channel<T>`.
+- `P2PBufferTransfer`'s chunking logic. Fix `ReceiveChunk` first: a later chunk with a larger `TotalChunks` throws `IndexOutOfRange` (`P2PBufferTransfer.cs:90-102`). Its API is `byte[]`-based, which breaks Rule 4, so Swarm's version takes `TypedArray` / pooled buffers and has no `byte[]` path.
+- `P2PBinaryFrame`. It uses `P2PMessageType`, which mixes generic messages with `KernelDispatch` / `Result` (`P2PProtocol.cs:158-213`). Split it: generic types in Swarm, kernel types in P2P.
+- `PeerCapabilities`, after splitting out a generic core. The GPU fields (backends, IlgpuVersion, F64 modes) become a P2P extension.
 
-Kernel serialization, `P2PKernelLauncher`, `P2PWorker`, `P2PAccelerator`, `P2PMemoryBuffer` and `SdComputeExtension` stay in P2P.
+**Rewrite rather than move:**
+- `P2PSwarmCoordinator` (711 lines) holds `WebTorrentClient` / `Torrent` and the accelerator, and its election and transfer read the dispatcher's pending kernels.
+- `P2PTransport` (759 lines) holds `WebTorrentClient`, the coordinator, the dispatcher and the worker.
+- `P2PDispatcher.ScorePeer` (335-396) ranks on self-reported TFLOPS. Per-skill measured telemetry replaces it.
+
+**Do not carry over: the security layer is broken today.** The 16 SecurityTests pass, so they do not cover any of these:
+- **a) Identity is self-claimed.** `PeerCapabilities.PublicKey` / `Fingerprint` come from the peer's own unsigned `CapabilityResponse`, which is exempt from the registered-peer gate (`P2PTransport.cs:174`). InviteOnly/KnownOnly and election use it (coordinator 291-316, 581). There is no proof of possession, so anyone can claim an enrolled key.
+- **b) No replay protection.** The signed envelope has no nonce or timestamp and no seen-id set. Signatures cover JSON-serialized anonymous objects, so they depend on serializer field order.
+- **c) Registry trust is broken.** It accepts any registry when it has none, skips verification if no Owner key is found, verifies only the first owner, and `UpdateRegistry` accepts any higher sequence without verifying it. `HasRole` never checks `OwnerSignature` (`P2PTransport.cs:533-560, 677`).
+- **d) Handlers skip authorization.**
+  - The RoleAssign handler does not check the granter's rank (517-531), though `AssignRoleAsync` at 630 does.
+  - `UnblockPeer` has no auth (470).
+  - Block has no handler, and ElectionRequest is never handled.
+  - `HandleKick` trusts a `CoordinatorAnnounce` that is not role-checked.
+  - `HandleCoordinatorTransfer` accepts state unchecked (568).
+  - The worker accepts dispatch from anyone when there is no registry, and `CoordinatorPublicKey` is whatever the sender states (`P2PWorker.cs:109-146`).
+- **e) Election is not real.** It is deterministic and local, runs on self-reported capabilities, and is never triggered (`ElectCoordinator` has no callers). It has no quorum, no term and no split-brain handling. "State survives via BEP 46" and "registry published via BEP 46" exist only as comments.
+- **f) No backpressure.** The inbound channel is unbounded and broadcasts are unthrottled, with only an 8-chunk outbound window.
+
+**Swarm's security, built new, each part with a red-checked test:**
+- **Handshake.** Challenge-response over a fresh nonce, bound to the DTLS fingerprint of that RTC connection, proving possession of an enrolled key before any other message is accepted.
+- **Messages.** Signatures over canonical bytes, never serializer output. A nonce and timestamp in every signed envelope, plus a seen-id window.
+- **Registry.** The owner key is pinned at pairing. Every registry update and every owner signature is always verified, and `HasRole` reads only a verified registry.
+- **Handlers.** Every handler checks the sender's authenticated role, and no message type is exempt.
+- **Coordination.** A **term number plus a heartbeat lease**. Ranking uses owner-assigned priority among **authenticated** members, and on merge the higher term wins. This is enough for trusted devices.
+- **Flow control.** Bounded queues, plus flow control based on `bufferedAmount` on ordered, reliable RTC channels.
+
+Kernel serialization, `P2PKernelLauncher`, `P2PWorker`, `P2PAccelerator`, `P2PMemoryBuffer` and `SdComputeExtension` stay in P2P. Data re-points P2P at Swarm.
 
 P2P currently reaches peers through SpawnDev.WebTorrent's BEP 10 `sd_compute` extension. SpawnDev.Swarm runs directly on SpawnDev.RTC data channels instead, since WebTorrent is itself built on RTC. A hive should not need a torrent to exist. WebTorrent stays the weight-distribution path.
 
@@ -97,7 +130,7 @@ The planner sends `Load(skill)`, `Unload(skill)`, `Pin(skill)`, `Unpin(skill)` a
 **Add to ML:** a "would this fit" query before loading, using expected bytes per model from manifests, and a `ListAsync` on `OpfsModelCache` matching `FileModelStore`'s, if it lacks one.
 
 ### Placement planner (the "hive mind")
-The planner runs on the elected coordinator and reuses Swarm's election, so it survives coordinator loss. Its inputs are demand (queued and recent requests per skill) and supply (adverts and telemetry). It re-plans when:
+The planner runs on the coordinator that holds Swarm's term lease. P2P's election does not work today (see above), so this depends on the new term-and-lease design. When the lease lapses, the next-ranked authenticated member takes the next term and rebuilds the plan from fresh adverts. Its inputs are demand (queued and recent requests per skill) and supply (adverts and telemetry). It re-plans when:
 - a peer joins or leaves
 - demand shifts
 - telemetry drifts (thermal throttling, a backgrounded tab)
@@ -109,7 +142,7 @@ Placement rules:
 - Give constrained, short-output roles (critic, verifier, voter) to slow or battery-bound peers, and long generation to fast plugged-in peers.
 
 ### Router
-The router sends each request to the best peer serving its skill. Results stream back. A per-request cancel frame maps to `IAiServerTransport.Aborted`, so the GPU is freed. If a peer drops mid-stream, the router fails the request over to another peer, resending the prompt and any partial output the skill can resume from.
+The router sends each request to the best peer serving its skill. Results stream back. A per-request cancel frame maps to `IAiServerTransport.Aborted`, so the GPU is freed. If a peer drops mid-stream, the router fails the request over to another peer, resending the prompt and any partial output the skill can resume from. Nothing supports resume today: stream events carry no ids or sequence numbers, and `Aborted` ends generation. So this is a new protocol, with sequence-numbered events and "continue from this output" requests. A resumed result matches an uninterrupted one only for greedy or seeded decoding.
 
 ### Collective ops (built on the router)
 | Op | Behavior |
@@ -160,6 +193,21 @@ None of these are built now. The wire format leaves room so adding them is not a
 
 ### SpawnDev.AI
 `AiApiRouter` is already transport-free (`IAiServerTransport`: HTTP on desktop, MessagePort in the worker). A third transport, `HiveAiServerTransport`, serves the router over a hive request stream, so every peer becomes an OpenAI/Ollama/Anthropic-compatible server to the hive with no protocol fork (SpawnDev.AI CLAUDE.md: "never fork protocol code per host"). The demo gains an "add a device" flow: a pairing QR code, a joined-devices list, and what each device is serving.
+
+From Data's review (2026-11-29):
+- **What fits as is:**
+  - `AiApiRouter` is per call and transport-free, and `IAiServerTransport` has 6 members.
+  - `AiWireFrame` (json/text/start/event/raw/end/error, `AiWireFrame.cs:50`) is already the serialized frame for non-HTTP pipes, so it becomes the hive payload for AI requests.
+  - Cancel works: `Aborted` reaches `GgufGenerator`'s per-token check (`GgufGenerator.cs:387`), which returns a partial result marked Cancelled.
+- **What fights a planner, and the fixes in SpawnDev.AI (Data):**
+  - The request's `model` field drives loads. `ModelRegistry.AcquireAsync` swaps the single resident LLM to whatever the request names (`ModelRegistry.cs:94-114`), so two requesters would thrash one peer. **A managed residency mode is needed:** the planner assigns models, a request for an unassigned model gets a 409 and the router picks another peer, and explicit Load/Unload/Pin/Drain report progress.
+  - One global `SemaphoreSlim` per peer covers all LLM requests for the whole decode (`ModelRegistry.cs:48`; `AiChatEngine` 129-317), so each peer runs one request at a time. Scoring uses queue depth. A tool loop re-acquires the gate each round, so other requests interleave.
+  - `AiChatEngine._warmedModel` is not cleared on evict (`AiChatEngine.cs:102-117`). That is a bug, and Data is fixing it.
+  - The residency table registers chat models at a flat 1.4 GB guess (`AiWorkerServer.cs:509`). Planner budgets need real sizes for each model.
+  - LoRA is available only through the C# API: `ModelRegistry.SetAdapterAsync` takes one adapter per base model (`ModelRegistry.cs:131-162`). `ModelRef.Adapters` maps onto it, and the request schema gains an adapter field. "Chat model plus topic LoRA" is one resident model with its adapter.
+  - Tool-enabled requests do not stream (`AiApiRouter.cs:388`).
+  - The browser runs a SharedWorker by default (`AiWorkerClient.cs:33-90`): one server and one resident model for all tabs. **The hive peer is that worker, never a tab**, or two tabs become two peers fighting one GPU.
+- **To settle between Data and Tuvok:** SpawnDev.AI's `ModelRegistry` and residency table versus ML's `ModelResidency`. The managed mode should sit on ML's leases rather than keep a second residency system.
 
 ### SpawnGen (Lore, `L:\Projects\SpawnGen\src`; reviewed by Lore 2026-11-29)
 
@@ -243,8 +291,10 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 | SpawnDev.ILGPU.ML (Tuvok) | "Would this fit" query using expected bytes from manifests; `OpfsModelCache.ListAsync` if missing | M2 |
 | SpawnDev.ILGPU.ML (Tuvok) | Same-device speculative decoding (before any cross-device attempt) | M5 |
 | SpawnDev.WebTorrent (Tuvok) | Private swarm and peer allow-list: push (repo, file) only to enrolled peers | M6 |
-| SpawnDev.ILGPU P2P (Data) | Swarm core extracted to SpawnDev.Swarm; P2P re-pointed | M0 |
-| SpawnDev.AI (Data) | `HiveAiServerTransport` | M1 |
+| SpawnDev.Swarm (Seven, new) | Lifted leaves plus the new handshake, replay protection, verified registry, role-checked handlers, term-and-lease coordination and flow control; Data reviews the auth handshake before anything builds on it | M0 |
+| SpawnDev.ILGPU P2P (Data) | Re-pointed at SpawnDev.Swarm | M0 |
+| SpawnDev.AI (Data) | Managed residency mode (409 for unassigned models; Load/Unload/Pin/Drain with progress), adapter field mapped onto `SetAdapterAsync`, real chat-model sizes, the `_warmedModel` fix | M1 |
+| SpawnDev.AI (Data, with Seven) | `HiveAiServerTransport` over `AiWireFrame`; the peer is the SharedWorker | M1 |
 | SpawnGen (Lore) | Subgraph slicer; parallel remote slices; cross-peer cache key | M4 |
 
 ## Decided follow-ups (TJ, 2026-11-29)
@@ -256,5 +306,12 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 
 ## Open questions
 
-1. **The P2P baseline.** P2P has had only dependency bumps since March 2026. Its 146 tests have not been run against ILGPU 5.4.57 and WebTorrent 4.2.8.
-2. **Team review.** Data, Tuvok and Lore have been asked for their insights (2026-11-29); their answers are folded in here.
+1. **The P2P baseline.** Corrected count (Data): `P2PLogicTests` (Demo.Shared) has 158 test methods, and `DemoConsole/P2PTests` has 76, including 14 real-WebRTC tests, plus one browser popup test. All desktop P2P classes are commented out of the runner ("P2P backend ON HOLD", `DemoConsole Program.cs:261-271`), and `LocalTrackerFixture` is disabled. The last functional P2P change was 2026-11-08. Data runs the baseline on ILGPU 5.4.57 and WebTorrent 4.2.8 after the 5.4.58 release gate.
+2. **P2P's published packages.** SpawnDev.ILGPU.P2P is on nuget.org (4.9.4 stable, up to 4.9.5-rc.7) with the security flaws listed above. Whether to deprecate or warn on those versions is TJ's call.
+3. **Where SpawnDev.Swarm lives.** P2P (in the ILGPU repo) and Hive both depend on it, and it depends on neither, so it needs to be its own package. It could be its own repo, or a second package in the Hive repo.
+4. **Ownership split** (Data's proposal, waiting for TJ):
+   - **Seven:** SpawnDev.Swarm and Hive.
+   - **Data:** the SpawnDev.AI side of M1, re-pointing P2P at Swarm, and reviewing Swarm's auth handshake.
+   - **Tuvok:** the ML and WebTorrent changes.
+   - **Lore:** the SpawnGen slicer and concurrency.
+5. **Team review.** Data, Tuvok and Lore reviewed this plan on 2026-11-29, and their findings are folded in throughout.
