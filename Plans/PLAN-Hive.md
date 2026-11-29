@@ -82,8 +82,19 @@ It then sends live **telemetry** in heartbeats, **per resident skill**: an EWMA 
 
 Peers are scored by **estimated time to completion for this request** (prompt length, expected output), never by backend label or raw TFLOPS. Gemini's point holds in both directions: a WebGPU M-series tab can beat a busy CUDA desktop, and a 4090 can beat a phone. Only the measurement tells you which.
 
+Telemetry comes from ML, not from timing calls from outside, since that would include the caller's awaits (Tuvok, 2026-11-29). Today ML has `GgufGenerator.GenerateFirstTokenIdsAsync` (TTFT), `GgufBatchDecoder.DecodeTimings` and capture step splits, but no per-call public throughput. **Add to ML:** a `GenerationStats` (prefill tokens and ms, decode tokens and ms, TTFT) on `GenerationResult`, and steps/s on the diffusion pipelines' progress callbacks. The EWMA belongs in Hive.
+
 ### Directives
 The planner sends `Load(skill)`, `Unload(skill)`, `Pin(skill)`, `Unpin(skill)` and `Drain` (finish queued work, then leave). Each peer acknowledges with progress, then `Ready` or `Failed(reason)`. A peer may refuse a directive that would exceed its budget, and the refusal goes back into the planner.
+
+**A peer carries out directives with ML's `ModelResidency`; Hive does not rebuild it** (Tuvok; design and measurements in `_DevComms/2026-11-25-tuvok-DESIGN-ml-model-residency.md`).
+- **Leases.** There is one `ModelResidency` per accelerator, owned by the app. `AcquireAsync<T>(key, load, expectedBytes, tag)` returns a lease, and a leased model is never evicted. So `Pin` means holding a lease, and `Unload` means `ReleaseAsync(tag)`.
+- **Budget and eviction.** `BudgetBytes` also sets ILGPU's `DeviceMemoryBudgetBytes`. Idle models are evicted LRU, raising `Evicted` with a `ModelEviction(Key, Bytes, Reason, ForKey)`, which the peer reports back to the planner.
+- **The advert's resident list** is `Resident` (Key, Bytes, Leases, LastUsed).
+- **Free VRAM** comes from `Accelerator.TryGetFreeMemory`, which returns false on browsers. Where it does, the advert reports `AllocatedDeviceBytes` / `ReclaimableDeviceBytes` against the budget.
+- **The advert's cached list** comes from `OpfsModelCache` (browser) and `FileModelStore.ListAsync` (desktop).
+
+**Add to ML:** a "would this fit" query before loading, using expected bytes per model from manifests, and a `ListAsync` on `OpfsModelCache` matching `FileModelStore`'s, if it lacks one.
 
 ### Placement planner (the "hive mind")
 The planner runs on the elected coordinator and reuses Swarm's election, so it survives coordinator loss. Its inputs are demand (queued and recent requests per skill) and supply (adverts and telemetry). It re-plans when:
@@ -119,6 +130,12 @@ Messages travel as framed messages on a Swarm channel. Control messages are smal
 `Advert`, `Telemetry`, `Directive`, `DirectiveAck`, `Request`, `StreamEvent`, `Result`, `Cancel`, `Error`, plus Swarm's own join, role and election messages.
 
 **Zero-copy is part of the API shape, not a call-site fix (Rule 4).** Bulk payloads (latents, conditioning, images, audio) cross as JS typed arrays in the browser and as pooled buffers on desktop. They go GPU -> `CopyToHostUint8ArrayAsync` -> data channel, and on the receiver data channel -> GPU upload. A payload never becomes `float[]` on the .NET heap. The send API takes `TypedArray` / `ArrayView1D` / pooled-buffer overloads that share one upload helper, so a `byte[]` path does not exist.
+
+Data-channel rules (Tuvok, 2026-11-29):
+- **Chunking.** Chrome caps an `RTCDataChannel` message at 256 KiB (SCTP), so bulk payloads are chunked, with backpressure through `bufferedAmountLowThreshold`.
+- **Channels.** Tensors go on an ordered reliable channel, and control messages on a separate channel so a large tensor never delays a cancel.
+- **Wasm.** Wasm-backend buffers live in a `SharedArrayBuffer`, and `send()` rejects a view on shared memory. That path takes **one** copy into a non-shared `ArrayBuffer`, on the JS side, never through .NET. It is the only copy on the wire path, and the code that makes it says so in a comment on that line.
+- **WebGPU.** Readback is `mapAsync`, at least one queue round trip. A source buffer is never disposed before the flush (ML CLAUDE.md batching rule). Upload on receipt is `writeBuffer` from the received `Uint8Array`.
 
 SpawnGen note: `PromptExecutor` copies with `ToHostAsync` before nodes that are not marked `[DeviceTensors]`. A remote node must be a device-tensor boundary, so that host copy never happens on the way out.
 
@@ -184,7 +201,9 @@ A cached result is reused only on the same backend.
 - Browser peers' per-origin model storage: each origin downloads its own copy.
 
 ### Weight distribution
-A hive-peer `IModelSource` sits beside `DesktopModelSource` and `StreamingModelSource`. A joining device pulls weights from peers that have them, through WebTorrent, before falling back to Hugging Face.
+Most of this exists: `SpawnDev.ILGPU.ML.WebTorrent` (at `SpawnDev.ILGPU.ML\SpawnDev.ILGPU.ML\SpawnDev.ILGPU.ML.WebTorrent`). `HubModelStream : IModelSource` provides `GetMagnetAsync` / `OpenAsync(repoId, filePath)` with the HF CDN as web seed, plus `OpenOllamaAsync` and `InspectAsync`. A deterministic magnet plus a web seed already covers "fetch (repo, file) from whoever has it".
+
+What is missing is **push to an enrolled peer**: a private swarm with a peer allow-list, so model bytes go only to hive members. That belongs in **SpawnDev.WebTorrent** (tracker and peer filtering), not in Hive. Hive supplies the allow-list from its KeyRegistry.
 
 ## Reconciling Gemini's input
 
@@ -197,8 +216,8 @@ A hive-peer `IModelSource` sits beside `DesktopModelSource` and `StreamingModelS
 | N-of-M quorum, grace window, straggler cancel | `FanOut / Gather` with per-request cancel. |
 | Fast generators, slow verifiers | Planner role rule. |
 | Sign outputs, weight by reputation, guard against sybils | Not needed for trusted devices. The fields are reserved for volunteer mode. |
-| `SpawnDev.ILGPU.ML.WebTorrent` + OPFS for model delivery | That project is not at `SpawnDev.ILGPU.ML/SpawnDev.ILGPU.ML.WebTorrent` (checked 2026-11-29; not searched further). Delivery is planned as a hive-peer `IModelSource` over SpawnDev.WebTorrent. |
-| Cross-peer speculative draft/verify | Kept as a measured experiment, not a commitment. It needs matching tokenizers, and each verify round adds a network round trip. Measure on LAN and over TURN before deciding. |
+| `SpawnDev.ILGPU.ML.WebTorrent` + OPFS for model delivery | Correct. The project exists one level deeper than Seven first looked, and its `HubModelStream` is the delivery path (see Weight distribution). |
+| Cross-peer speculative draft/verify | Per Tuvok's arithmetic, cross-device speculative decoding **loses against a fast verifier**: a 2-20 ms LAN round trip costs more than a desktop's 5-10 ms per token on small and medium models. It is **worth measuring for a slow verifier** (a big model at around 300 ms per token), where the round trip is noise. Order: same-device speculative decoding in ML first (zero round trip; ML has none yet), then cross-device for slow verifiers only, measured. |
 
 ## Milestones and gates
 
@@ -215,6 +234,18 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
+
+## Library changes the hive needs (Rule 2: fixed in the library, never faked in Hive)
+
+| Library (editor) | Change | Needed by |
+|---|---|---|
+| SpawnDev.ILGPU.ML (Tuvok) | `GenerationStats` on `GenerationResult`; steps/s on diffusion progress callbacks | M2 |
+| SpawnDev.ILGPU.ML (Tuvok) | "Would this fit" query using expected bytes from manifests; `OpfsModelCache.ListAsync` if missing | M2 |
+| SpawnDev.ILGPU.ML (Tuvok) | Same-device speculative decoding (before any cross-device attempt) | M5 |
+| SpawnDev.WebTorrent (Tuvok) | Private swarm and peer allow-list: push (repo, file) only to enrolled peers | M6 |
+| SpawnDev.ILGPU P2P (Data) | Swarm core extracted to SpawnDev.Swarm; P2P re-pointed | M0 |
+| SpawnDev.AI (Data) | `HiveAiServerTransport` | M1 |
+| SpawnGen (Lore) | Subgraph slicer; parallel remote slices; cross-peer cache key | M4 |
 
 ## Decided follow-ups (TJ, 2026-11-29)
 
