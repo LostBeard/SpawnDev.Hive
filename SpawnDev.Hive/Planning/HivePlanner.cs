@@ -17,6 +17,7 @@ namespace SpawnDev.Hive.Planning
             var work = snapshot.Peers.GroupBy(p => p.PeerId, StringComparer.Ordinal).Select(g => g.First())
                 .OrderBy(p => p.PeerId, StringComparer.Ordinal).Select(p => new PeerWork(p)).ToList();
             var byId = work.ToDictionary(w => w.Peer.PeerId, StringComparer.Ordinal);
+            AssignDeviceShares(work);
             var unusable = new HashSet<(string, string)>(snapshot.Unusable ?? Array.Empty<(string, string)>());
             var current = snapshot.CurrentPlacement ?? new Dictionary<string, IReadOnlyList<string>>();
             var catalog = new Dictionary<string, HiveSkillDemand>(StringComparer.Ordinal);
@@ -101,10 +102,34 @@ namespace SpawnDev.Hive.Planning
                 unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, null));
             }
 
+            // Finding F: hosts on a shared device that can apply it get their share as their budget, when it moved enough.
+            var budgets = new List<HiveDirective>();
+            foreach (var w in work)
+            {
+                if (w.Share is not long share || !w.Peer.SupportsSetBudget) continue;
+                if (Math.Abs(share - w.Peer.BudgetBytes) <= o.BudgetChangeThreshold * w.Peer.DeviceTotalBytes) continue;
+                budgets.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.SetBudget, "", Array.Empty<string>(), null, share));
+            }
+
             return new HivePlan(
                 placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
                 retiring.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
-                unloads.Concat(loads).ToList());
+                budgets.Concat(unloads).Concat(loads).ToList());
+        }
+
+        // Finding F (Data): hosts sharing a DeviceId split the device. Each keeps what it holds now; the device's remaining memory is
+        // split equally among them. If what they hold already exceeds the device, each share is just what it holds (nothing more fits).
+        private static void AssignDeviceShares(List<PeerWork> work)
+        {
+            foreach (var group in work.Where(w => w.Peer.DeviceId != null && w.Peer.DeviceTotalBytes > 0).GroupBy(w => w.Peer.DeviceId!, StringComparer.Ordinal))
+            {
+                var hosts = group.OrderBy(w => w.Peer.PeerId, StringComparer.Ordinal).ToList();
+                var total = hosts.Max(w => w.Peer.DeviceTotalBytes);
+                var held = hosts.Select(w => w.Resident.Values.Sum(r => r.Bytes)).ToList();
+                var free = Math.Max(0, total - held.Sum());
+                for (int i = 0; i < hosts.Count; i++)
+                    hosts[i].Share = held[i] + free / hosts.Count + (i < free % hosts.Count ? 1 : 0);
+            }
         }
 
         // Rule 2: enough peers to keep each at TargetUtilisation, at least one; at least two when hot; at most MaxReplicas.
@@ -129,11 +154,17 @@ namespace SpawnDev.Hive.Planning
         private static double Ect(PeerWork w, HiveSkillDemand d, HivePlannerOptions o)
         {
             var service = SecondsPerRequest(w, d) * (w.Peer.QueueDepth + 1) / Math.Max(MinIdleShare, 1 - w.PlannedUtilisation);
+            // Finding G: a Turns host keeps only what fits. If the Turns skills placed here plus this one need more than the budget,
+            // the host will swap, so this skill's models are not counted as resident (they cost a load, or a download if not on disk).
+            var swaps = d.Skill.FitMode == HiveFitMode.Turns
+                && w.TurnsBytes.Keys.Union(d.Skill.Models.Select(m => m.Key), StringComparer.Ordinal)
+                    .Sum(k => w.TurnsBytes.TryGetValue(k, out var b) ? b : d.Skill.Models.First(m => m.Key == k).Bytes) > w.Budget;
             double penalty = 0;
             foreach (var m in d.Skill.Models)
             {
-                if (w.Resident.ContainsKey(m.Key)) continue;
-                penalty += m.Bytes / 1e9 * (w.Cached.Contains(m.Key) ? o.LoadSecondsPerGB : o.DownloadSecondsPerGB);
+                var resident = w.Resident.ContainsKey(m.Key);
+                if (resident && !swaps) continue;
+                penalty += m.Bytes / 1e9 * (resident || w.Cached.Contains(m.Key) ? o.LoadSecondsPerGB : o.DownloadSecondsPerGB);
             }
             return service + penalty;
         }
@@ -152,7 +183,7 @@ namespace SpawnDev.Hive.Planning
         {
             if (s.Models.Count == 0) return true;
             if (s.FitMode is not (HiveFitMode.Sum or HiveFitMode.Turns)) return false; // a fit mode from a newer peer: not placeable here
-            if (s.FitMode == HiveFitMode.Turns) return s.Models.Max(m => m.Bytes) <= w.Peer.BudgetBytes;
+            if (s.FitMode == HiveFitMode.Turns) return s.Models.Max(m => m.Bytes) <= w.Budget;
             var missing = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).Sum(m => m.Bytes);
             return missing <= w.FreeBytes + w.Evictable().Sum(r => r.Bytes);
         }
@@ -179,7 +210,11 @@ namespace SpawnDev.Hive.Planning
 
         private static void Reserve(PeerWork w, HiveSkillDemand d, int replicas)
         {
-            foreach (var m in d.Skill.Models) w.Needed.Add(m.Key);
+            foreach (var m in d.Skill.Models)
+            {
+                w.Needed.Add(m.Key);
+                if (d.Skill.FitMode == HiveFitMode.Turns) w.TurnsBytes[m.Key] = m.Bytes;
+            }
             w.PlannedUtilisation += d.RequestsPerSecond * SecondsPerRequest(w, d) / Math.Max(1, replicas);
         }
 
@@ -191,7 +226,14 @@ namespace SpawnDev.Hive.Planning
             public HashSet<string> Cached { get; }
             public HashSet<string> Needed { get; } = new(StringComparer.Ordinal);
             public double PlannedUtilisation { get; set; }
-            public long FreeBytes => Peer.BudgetBytes - Resident.Values.Sum(r => r.Bytes);
+            // Finding F: this host's share of a shared device (null when it is its own device).
+            public long? Share { get; set; }
+            // The budget the plan works within: the share where the host applies SetBudget, min(advertised, share) where it cannot,
+            // the advertised budget otherwise.
+            public long Budget => Share is long s ? (Peer.SupportsSetBudget ? s : Math.Min(s, Peer.BudgetBytes)) : Peer.BudgetBytes;
+            public long FreeBytes => Budget - Resident.Values.Sum(r => r.Bytes);
+            // Models of Turns skills this plan placed here, with their bytes (finding G).
+            public Dictionary<string, long> TurnsBytes { get; } = new(StringComparer.Ordinal);
 
             public PeerWork(HivePeerState peer)
             {

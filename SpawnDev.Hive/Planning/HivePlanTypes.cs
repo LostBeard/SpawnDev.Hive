@@ -49,8 +49,14 @@ namespace SpawnDev.Hive.Planning
     /// <param name="MeasuredSecondsPerRequest">Telemetry: measured seconds per request, by skill key.</param>
     /// <param name="SpeedFactor">Relative speed used until telemetry exists (1 = the demand's expected seconds).</param>
     /// <param name="PluggedIn">Mains power (preferred over battery on a tie).</param>
+    /// <param name="DeviceId">The physical device this host's models live on (Data's finding F). Hosts sharing a DeviceId (two apps on one
+    /// GPU) share <paramref name="DeviceTotalBytes"/>: the planner splits it between them. Null: this host is its own device.</param>
+    /// <param name="DeviceTotalBytes">The device's whole model memory (0 = unknown: the host's budget is used alone).</param>
+    /// <param name="SupportsSetBudget">The host applies a SetBudget directive to its own residency (advertised feature "set-budget").
+    /// Otherwise the planner plans within min(advertised budget, share) and sends no SetBudget.</param>
     public sealed record HivePeerState(string PeerId, string Backend, long BudgetBytes, IReadOnlyList<HiveResidentModel> Resident, IReadOnlyCollection<string> Cached,
-        int QueueDepth = 0, IReadOnlyDictionary<string, double>? MeasuredSecondsPerRequest = null, double SpeedFactor = 1.0, bool PluggedIn = true);
+        int QueueDepth = 0, IReadOnlyDictionary<string, double>? MeasuredSecondsPerRequest = null, double SpeedFactor = 1.0, bool PluggedIn = true,
+        string? DeviceId = null, long DeviceTotalBytes = 0, bool SupportsSetBudget = false);
 
     /// <summary>Demand for a skill, from the routers' reports.</summary>
     /// <param name="Skill">The skill.</param>
@@ -75,6 +81,8 @@ namespace SpawnDev.Hive.Planning
         Load,
         /// <summary>Unload the listed models of the skill.</summary>
         Unload,
+        /// <summary>Set the host's model budget to <see cref="HiveDirective.BudgetBytes"/> (its share of a shared device; finding F).</summary>
+        SetBudget,
     }
 
     /// <summary>A directive for one peer.</summary>
@@ -86,7 +94,8 @@ namespace SpawnDev.Hive.Planning
     /// planner names no victims: the host loads normally and reports any eviction its own residency makes (Data's interim contract,
     /// 2026-11-30: SpawnDev.AI refuses any mayEvict with 501 until ML can constrain victims). An empty list will mean "drop nothing" once
     /// hosts support it; the planner does not send it yet.</param>
-    public sealed record HiveDirective(string PeerId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models, IReadOnlyList<string>? MayEvict);
+    /// <param name="BudgetBytes">For SetBudget: the host's new budget.</param>
+    public sealed record HiveDirective(string PeerId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models, IReadOnlyList<string>? MayEvict, long BudgetBytes = 0);
 
     /// <summary>The planner's output.</summary>
     /// <param name="Placement">Skill key to peer ids, best first: where routers send new requests.</param>
@@ -110,5 +119,7 @@ namespace SpawnDev.Hive.Planning
         public double LoadSecondsPerGB { get; init; } = 2.0;
         /// <summary>Seconds per GB to download a model the peer does not have.</summary>
         public double DownloadSecondsPerGB { get; init; } = 30.0;
+        /// <summary>A SetBudget is sent only when a host's share differs from its advertised budget by more than this share of the device.</summary>
+        public double BudgetChangeThreshold { get; init; } = 0.05;
     }
 }

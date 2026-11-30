@@ -189,6 +189,51 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(tooBig.Placement.Count == 0, $"a 9 GB model cannot fit an 8 GB peer: {Show(tooBig)}");
         }
 
+        /// <summary>
+        /// Finding F: two hosts on one 12 GB GPU each advertise 12 GB. The planner splits the device (6 GB each), so together they never
+        /// hold more than the card; a third 5 GB skill goes to the peer with its own device; each shared host gets a SetBudget of its share.
+        /// </summary>
+        [TestMethod]
+        public void Planner_SharedDevice_NotOversubscribed_SetBudgetSent()
+        {
+            HivePeerState Shared(string id) => new(id, "cuda", 12 * GB, Array.Empty<HiveResidentModel>(), new[] { "s1", "s2", "s3" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
+            var c = Peer("c", budget: 12 * GB, cached: new[] { "s1", "s2", "s3" }, speed: 0.5); // slower, so the shared pair is tried first
+            var skills = new[] { Skill("s1", 5 * GB), Skill("s2", 5 * GB), Skill("s3", 5 * GB) };
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a"), Shared("b"), c }, skills.Select(s => Want(s, rps: 0.1)).ToArray()));
+            long OnDevice(string id) => plan.Placement.Where(p => p.Value.Contains(id)).Sum(p => 5 * GB);
+            Expect(OnDevice("a") + OnDevice("b") <= 12 * GB, $"the shared GPU holds {(OnDevice("a") + OnDevice("b")) / GB} GB of a 12 GB card: {Show(plan)}");
+            Expect(plan.Placement.Count == 3, $"all three skills should be placed (one on c): {Show(plan)}");
+            var budgets = plan.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).OrderBy(d => d.PeerId).ToList();
+            Expect(budgets.Count == 2 && budgets.All(d => d.BudgetBytes == 6 * GB) && budgets[0].PeerId == "a" && budgets[1].PeerId == "b", $"expected SetBudget 6 GB to a and b: {Show(plan)}");
+        }
+
+        /// <summary>Finding F, a host that cannot apply SetBudget: none is sent, and the plan still stays within min(advertised, share).</summary>
+        [TestMethod]
+        public void Planner_SharedDevice_NoSetBudgetWhenUnsupported()
+        {
+            HivePeerState Shared(string id) => new(id, "cuda", 12 * GB, Array.Empty<HiveResidentModel>(), new[] { "s1", "s2" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: false);
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a"), Shared("b") }, new[] { Want(Skill("s1", 5 * GB)), Want(Skill("s2", 5 * GB)) }));
+            Expect(plan.Directives.All(d => d.Kind != HiveDirectiveKind.SetBudget), $"no SetBudget to hosts that cannot apply it: {Show(plan)}");
+            Expect(On(plan, "s1").Count == 1 && On(plan, "s2").Count == 1 && On(plan, "s1")[0] != On(plan, "s2")[0], $"one 5 GB skill per 6 GB share: {Show(plan)}");
+        }
+
+        /// <summary>
+        /// Finding G: a Turns host keeps only what fits. Peer a (8 GB) advertises both x and y resident, but the Turns skills t1 {x} and
+        /// t2 {y} need 10 GB together, so placing both there means swapping; t2 goes to b, which has y on disk, instead of counting a's
+        /// stale "resident" y as free.
+        /// </summary>
+        [TestMethod]
+        public void Planner_TurnsSwap_ResidentIsNotFreeWhenItCannotStay()
+        {
+            var t1 = new HiveSkill("t1", new[] { new HiveModel("x", 5 * GB) }, HiveFitMode.Turns);
+            var t2 = new HiveSkill("t2", new[] { new HiveModel("y", 5 * GB) }, HiveFitMode.Turns);
+            var a = Peer("a", budget: 8 * GB, resident: new[] { Res("x", 5 * GB), Res("y", 5 * GB) });
+            var b = Peer("b", budget: 8 * GB, cached: new[] { "y" });
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, b }, new[] { Want(t1, rps: 0.2), Want(t2, rps: 0.1) }));
+            Expect(On(plan, "t1").SequenceEqual(new[] { "a" }), $"t1 on a: {Show(plan)}");
+            Expect(On(plan, "t2").SequenceEqual(new[] { "b" }), $"t2 should go to b (a would swap): {Show(plan)}");
+        }
+
         /// <summary>Same input, same plan, whatever order the peers and demand arrive in.</summary>
         [TestMethod]
         public void Planner_Deterministic_InputOrderIrrelevant()

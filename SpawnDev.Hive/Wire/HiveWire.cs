@@ -36,9 +36,13 @@ namespace SpawnDev.Hive.Wire
     /// <param name="FailedSkills">Skills whose last load failed (SpawnDev.AI's Failed assignments): unusable here for now.</param>
     /// <param name="WireVersion">The sender's Hive wire version (<see cref="HiveWire.Version"/>), so a coordinator can say which wire a peer speaks.</param>
     /// <param name="Features">Optional features the sender supports (a coordinator sends a feature's messages only to peers that list it).</param>
+    /// <param name="DeviceId">The physical device (finding F); travels as extension 1, so wire-version-2 peers without it skip it.</param>
+    /// <param name="DeviceTotalBytes">The device's whole model memory (extension 2; 0 = unknown).</param>
+    /// <param name="DeviceFreeBytes">Device-wide free memory where the backend reports it, all processes counted (extension 3; -1 = unknown).</param>
     public sealed record HiveAdvert(ulong Term, string Backend, long BudgetBytes, IReadOnlyList<HiveResidentModel> Resident, IReadOnlyList<string> Cached,
         int QueueDepth, IReadOnlyDictionary<string, double> MeasuredSecondsPerRequest, double SpeedFactor, bool PluggedIn, IReadOnlyList<string> FailedSkills,
-        int WireVersion = HiveWire.Version, IReadOnlyList<string>? Features = null);
+        int WireVersion = HiveWire.Version, IReadOnlyList<string>? Features = null,
+        string? DeviceId = null, long DeviceTotalBytes = 0, long DeviceFreeBytes = -1);
 
     /// <summary>A router's demand report.</summary>
     /// <param name="Skills">Demand per skill over the report window.</param>
@@ -54,8 +58,9 @@ namespace SpawnDev.Hive.Wire
     /// <param name="Models">Model keys to load or unload.</param>
     /// <param name="Skill">For a Load: the skill's definition (models with bytes, fit mode, backend), so the host can load it.</param>
     /// <param name="MayEvict">For a Load: the only models the host may drop; null = omitted (Data's interim contract).</param>
+    /// <param name="BudgetBytes">For a SetBudget: the host's new budget (extension 1).</param>
     public sealed record HiveDirectiveMessage(ulong Term, ulong PlanSeq, byte[] DirectiveId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models,
-        HiveSkill? Skill, IReadOnlyList<string>? MayEvict);
+        HiveSkill? Skill, IReadOnlyList<string>? MayEvict, long BudgetBytes = 0);
 
     /// <summary>How a directive went.</summary>
     public enum HiveAckStatus
@@ -138,8 +143,24 @@ namespace SpawnDev.Hive.Wire
             .I64(Micro(a.SpeedFactor)).Bool(a.PluggedIn)
             .List(a.FailedSkills, (w, f) => w.String(f))
             .U16((ushort)a.WireVersion).List(a.Features ?? Array.Empty<string>(), (w, f) => w.String(f))
-            .Extensions(null)
+            .Extensions(AdvertExtensions(a))
             .ToArray();
+
+        // Advert extensions (wire version 2, additive): 1 = DeviceId (UTF-8), 2 = DeviceTotalBytes (i64), 3 = DeviceFreeBytes (i64).
+        private static List<CanonicalExtension> AdvertExtensions(HiveAdvert a)
+        {
+            var list = new List<CanonicalExtension>();
+            if (a.DeviceId != null) list.Add(new CanonicalExtension(1, System.Text.Encoding.UTF8.GetBytes(a.DeviceId)));
+            if (a.DeviceTotalBytes > 0) list.Add(new CanonicalExtension(2, new CanonicalWriter().I64(a.DeviceTotalBytes).ToArray()));
+            if (a.DeviceFreeBytes >= 0) list.Add(new CanonicalExtension(3, new CanonicalWriter().I64(a.DeviceFreeBytes).ToArray()));
+            return list;
+        }
+
+        private static long ExtI64(IReadOnlyList<CanonicalExtension> ext, ushort tag, long missing)
+        {
+            foreach (var e in ext) if (e.Tag == tag) { var r = new CanonicalReader(e.Value); var v = r.I64(); r.End(); return v; }
+            return missing;
+        }
 
         /// <summary>Decodes an advert; throws <see cref="CanonicalFormatException"/> on anything malformed.</summary>
         public static HiveAdvert DecodeAdvert(ReadOnlyMemory<byte> data)
@@ -153,9 +174,16 @@ namespace SpawnDev.Hive.Wire
                 FromMicro(r.I64()), r.Bool(),
                 r.List(r2 => r2.String()),
                 r.U16(), r.List(r2 => r2.String()));
-            r.Extensions();
+            var ext = r.Extensions();
             r.End();
-            return a;
+            string? deviceId = null;
+            foreach (var e in ext)
+                if (e.Tag == 1)
+                {
+                    try { deviceId = new System.Text.UTF8Encoding(false, true).GetString(e.Value.Span); }
+                    catch (System.Text.DecoderFallbackException) { throw new CanonicalFormatException("Invalid UTF-8 in the advert's DeviceId."); }
+                }
+            return a with { DeviceId = deviceId, DeviceTotalBytes = ExtI64(ext, 2, 0), DeviceFreeBytes = ExtI64(ext, 3, -1) };
         }
 
         /// <summary>Encodes a demand report.</summary>
@@ -184,7 +212,7 @@ namespace SpawnDev.Hive.Wire
                 .List(m.Models, (w, k) => w.String(k))
                 .Optional(m.Skill, WriteSkill)
                 .Optional(m.MayEvict, (w, l) => w.List(l, (w2, k) => w2.String(k)))
-                .Extensions(null)
+                .Extensions(m.Kind == HiveDirectiveKind.SetBudget ? new[] { new CanonicalExtension(1, new CanonicalWriter().I64(m.BudgetBytes).ToArray()) } : null)
                 .ToArray();
         }
 
@@ -196,9 +224,9 @@ namespace SpawnDev.Hive.Wire
             if (id.Length != 16) throw new CanonicalFormatException("A directive id is 16 bytes.");
             var m = new HiveDirectiveMessage(term, seq, id, Raw<HiveDirectiveKind>(r.U8()), r.String(), r.List(r2 => r2.String()),
                 r.OptionalRef(ReadSkill), r.OptionalRef(r2 => (IReadOnlyList<string>)r2.List(r3 => r3.String())));
-            r.Extensions();
+            var ext = r.Extensions();
             r.End();
-            return m;
+            return m with { BudgetBytes = ExtI64(ext, 1, 0) };
         }
 
         /// <summary>Encodes a directive ack.</summary>

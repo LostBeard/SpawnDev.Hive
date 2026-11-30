@@ -94,6 +94,9 @@ namespace SpawnDev.Hive
         /// <summary>Raised when a placement newer than the last one arrives.</summary>
         public event Action<HivePlacementMessage>? PlacementChanged;
 
+        /// <summary>The advert feature a host lists when it applies SetBudget directives (finding F).</summary>
+        public const string SetBudgetFeature = "set-budget";
+
         private static string Id(byte[] key) => Convert.ToHexString(key).ToLowerInvariant();
         private string? CoordinatorId { get { var c = _coordinator.Coordinator; return c == null ? null : Id(c); } }
 
@@ -202,7 +205,9 @@ namespace SpawnDev.Hive
         {
             if (_host == null) return; // a requester-only member offers nothing to place on
             var st = await _host.GetStateAsync();
-            var advert = new HiveAdvert(term, st.Backend, st.BudgetBytes, st.Resident, st.Cached, st.QueueDepth, st.MeasuredSecondsPerRequest, st.SpeedFactor, st.PluggedIn, st.FailedSkills);
+            var advert = new HiveAdvert(term, st.Backend, st.BudgetBytes, st.Resident, st.Cached, st.QueueDepth, st.MeasuredSecondsPerRequest, st.SpeedFactor, st.PluggedIn, st.FailedSkills,
+                Features: st.SupportsSetBudget ? new[] { SetBudgetFeature } : Array.Empty<string>(),
+                DeviceId: st.DeviceId, DeviceTotalBytes: st.DeviceTotalBytes, DeviceFreeBytes: st.DeviceFreeBytes);
             await SendToAsync(to, HiveWireTypes.Advert, HiveWire.Encode(advert));
         }
 
@@ -236,8 +241,9 @@ namespace SpawnDev.Hive
                 HiveHostResult r;
                 try
                 {
-                    if (m.Kind is not (HiveDirectiveKind.Load or HiveDirectiveKind.Unload)) r = new HiveHostResult(HiveAckStatus.Refused, $"unsupported directive kind {(int)m.Kind}");
+                    if (m.Kind is not (HiveDirectiveKind.Load or HiveDirectiveKind.Unload or HiveDirectiveKind.SetBudget)) r = new HiveHostResult(HiveAckStatus.Refused, $"unsupported directive kind {(int)m.Kind}");
                     else if (_host == null) r = new HiveHostResult(HiveAckStatus.Refused, "this member hosts nothing");
+                    else if (m.Kind == HiveDirectiveKind.SetBudget) r = m.BudgetBytes > 0 ? await _host.SetBudgetAsync(m.BudgetBytes) : new HiveHostResult(HiveAckStatus.Failed, "a SetBudget without a budget");
                     else if (m.Kind == HiveDirectiveKind.Load)
                     {
                         if (m.Skill == null) r = new HiveHostResult(HiveAckStatus.Failed, "a Load without its skill definition");
@@ -414,7 +420,7 @@ namespace SpawnDev.Hive
         private readonly Dictionary<string, HiveAdvert> _adverts = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HiveDemandReport Report, long At)> _reports = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Peer, string Skill), long> _unusable = new();
-        private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt)> _pending = new();
+        private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt, long Budget)> _pending = new();
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _retiring = new Dictionary<string, IReadOnlyList<string>>();
 
@@ -452,6 +458,9 @@ namespace SpawnDev.Hive
                     _pending.Remove(k);
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
                     if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
+                    // An applied SetBudget changes the host's budget now; its next advert may arrive after the next plan, which would
+                    // otherwise see the old budget and send the same SetBudget again.
+                    else if (k.Kind == HiveDirectiveKind.SetBudget && _adverts.TryGetValue(from, out var adv)) _adverts[from] = adv with { BudgetBytes = v.Budget };
                     _planDirty = true;
                 }
             }
@@ -513,7 +522,8 @@ namespace SpawnDev.Hive
                 foreach (var id in online)
                 {
                     if (!_adverts.TryGetValue(id, out var a)) continue; // no advert yet: not planned on
-                    peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, a.Resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn));
+                    peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, a.Resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn,
+                        a.DeviceId, a.DeviceTotalBytes, a.Features?.Contains(SetBudgetFeature) == true));
                     foreach (var f in a.FailedSkills) _unusable[(id, f)] = Math.Max(_unusable.GetValueOrDefault((id, f)), now + (long)_o.RetryAfter.TotalMilliseconds);
                 }
                 // Demand: every router's report summed per skill.
@@ -528,9 +538,9 @@ namespace SpawnDev.Hive
                     var key = (d.PeerId, d.SkillKey, d.Kind);
                     if (_pending.ContainsKey(key)) continue; // already sent and not answered: wait
                     var id = Guid.NewGuid().ToByteArray();
-                    _pending[key] = (id, now);
+                    _pending[key] = (id, now, d.BudgetBytes);
                     sends.Add((d.PeerId, new HiveDirectiveMessage(term, _planSeq, id, d.Kind, d.SkillKey, d.Models,
-                        d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null, d.MayEvict)));
+                        d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null, d.MayEvict, d.BudgetBytes)));
                 }
                 _currentPlacement = result.Placement;
                 _retiring = result.Retiring;

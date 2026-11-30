@@ -13,8 +13,15 @@ namespace SpawnDev.Hive
     /// <param name="SpeedFactor">Relative speed until telemetry exists.</param>
     /// <param name="PluggedIn">Mains power.</param>
     /// <param name="FailedSkills">Skills whose last load failed.</param>
+    /// <param name="DeviceId">The physical device this host's models live on (stable per machine and accelerator, e.g. a hash of the
+    /// machine id and the GPU's PCI id). Hosts on one device share it (finding F). Null: this host is its own device.</param>
+    /// <param name="DeviceTotalBytes">The device's whole model memory (0 = unknown).</param>
+    /// <param name="DeviceFreeBytes">Device-wide free memory, every process counted, where the backend reports it (CUDA); -1 = unknown.</param>
+    /// <param name="SupportsSetBudget">True when <see cref="IHiveSkillHost.SetBudgetAsync"/> applies the budget to the host's residency.
+    /// Until a host has a share it should advertise a configured share of a shared device, never the whole card.</param>
     public sealed record HiveHostState(string Backend, long BudgetBytes, IReadOnlyList<HiveResidentModel> Resident, IReadOnlyList<string> Cached, int QueueDepth,
-        IReadOnlyDictionary<string, double> MeasuredSecondsPerRequest, double SpeedFactor, bool PluggedIn, IReadOnlyList<string> FailedSkills);
+        IReadOnlyDictionary<string, double> MeasuredSecondsPerRequest, double SpeedFactor, bool PluggedIn, IReadOnlyList<string> FailedSkills,
+        string? DeviceId = null, long DeviceTotalBytes = 0, long DeviceFreeBytes = -1, bool SupportsSetBudget = false);
 
     /// <summary>The outcome of a directive on the host.</summary>
     /// <param name="Status">Ready, Failed or Refused.</param>
@@ -40,6 +47,13 @@ namespace SpawnDev.Hive
 
         /// <summary>Unloads the listed models of the skill (never a model with requests in flight).</summary>
         Task<HiveHostResult> UnloadAsync(string skillKey, IReadOnlyList<string> models);
+
+        /// <summary>
+        /// Sets the host's model budget: its share of a device it shares with other hosts (finding F). The host enforces it on its own
+        /// residency (SpawnDev.AI: ModelResidency.BudgetBytes). The default refuses; a host that implements it also sets
+        /// <see cref="HiveHostState.SupportsSetBudget"/>.
+        /// </summary>
+        Task<HiveHostResult> SetBudgetAsync(long budgetBytes) => Task.FromResult(new HiveHostResult(HiveAckStatus.Refused, "this host does not apply budgets"));
 
         /// <summary>Raised when the state changed (a load finished, an eviction, telemetry moved), so the peer re-advertises.</summary>
         event Action? Changed;

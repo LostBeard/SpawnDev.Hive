@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1 (2026-11-30)
+
+Wire-compatible with 0.2.0: everything new rides on wire version 2's extension list and feature list, which is what they are for.
+
+- **Per-device budgets (Data's finding F).** Two hosts on one GPU (say SpawnDev.AI and SpawnGen in separate processes) each
+  believed they had the whole card.
+  - A host now reports `DeviceId`, `DeviceTotalBytes` and, where the backend can, `DeviceFreeBytes`. They travel as advert
+    extensions 1-3.
+  - The planner splits each shared device: every host keeps what it holds and the remaining memory is split equally. It plans
+    within those shares.
+  - It sends `SetBudget` (a new directive kind; the budget is in directive extension 1) to hosts that list the `set-budget`
+    feature. A host that cannot apply budgets is planned within min(advertised, share) and gets none.
+  - `IHiveSkillHost.SetBudgetAsync` has a default implementation that refuses, so existing hosts compile unchanged.
+  - An applied SetBudget updates the coordinator's view of that host at once. Without this the next plan, made before the host's
+    new advert arrived, sent the same SetBudget again (found by the live test).
+- **Turns swap state (Data's finding G).** A Turns host keeps only what fits. If the Turns skills placed on a peer would need more
+  than its budget, a skill's models there are not counted as resident (they cost a load), so a peer that need not swap wins.
+- Tests:
+  - `Planner_SharedDevice_NotOversubscribed_SetBudgetSent`
+  - `Planner_SharedDevice_NoSetBudgetWhenUnsupported`
+  - `Planner_TurnsSwap_ResidentIsNotFreeWhenItCannotStay`
+  - `Node_SharedDevice_SetBudgetApplied` (live sessions)
+
+  Six mutations each fail a test. The ack-update mutation fails the live test in 1 of 3 runs, because that bug is a race.
+
 ## 0.2.0 (2026-11-30)
 
 **BREAKING: does not interoperate with 0.1.x. The whole hive upgrades together**, together with SpawnDev.AI's 0x100 and

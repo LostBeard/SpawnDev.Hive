@@ -33,8 +33,25 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
         /// <summary>The backend string.</summary>
         public string Backend { get; }
-        /// <summary>The budget.</summary>
-        public long BudgetBytes { get; }
+        /// <summary>The budget (changed by SetBudget).</summary>
+        public long BudgetBytes { get; private set; }
+        /// <summary>The device this host shares (finding F), or null.</summary>
+        public string? DeviceId { get; init; }
+        /// <summary>The shared device's whole memory (0 = not shared).</summary>
+        public long DeviceTotalBytes { get; init; }
+        /// <summary>Whether this host applies SetBudget.</summary>
+        public bool SupportsSetBudget { get; init; }
+        /// <summary>Budgets applied by SetBudget, in order.</summary>
+        public List<long> BudgetsSet { get; } = new();
+
+        /// <summary>Applies a share of the device as this host's budget (only when <see cref="SupportsSetBudget"/>).</summary>
+        public Task<HiveHostResult> SetBudgetAsync(long budgetBytes)
+        {
+            if (!SupportsSetBudget) return Task.FromResult(new HiveHostResult(HiveAckStatus.Refused, "this host does not apply budgets"));
+            lock (_gate) { BudgetBytes = budgetBytes; BudgetsSet.Add(budgetBytes); }
+            Changed?.Invoke();
+            return Task.FromResult(new HiveHostResult(HiveAckStatus.Ready));
+        }
         /// <summary>Models on "disk".</summary>
         public List<string> Cached { get; }
         /// <summary>The most bytes ever resident at once.</summary>
@@ -58,7 +75,8 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             lock (_gate)
                 return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
                     _resident.Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
-                    Cached.ToList(), _queue, new Dictionary<string, double>(_measured), 1.0, true, Array.Empty<string>()));
+                    Cached.ToList(), _queue, new Dictionary<string, double>(_measured), 1.0, true, Array.Empty<string>(),
+                    DeviceId, DeviceTotalBytes, -1, SupportsSetBudget));
         }
 
         /// <inheritdoc/>

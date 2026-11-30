@@ -271,6 +271,43 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             }
         }
 
+        /// <summary>
+        /// Finding F on live sessions: two members whose hosts share one 12 GB device, each advertising the whole card, are each sent a
+        /// SetBudget of their 6 GB share; they apply it and advertise it, and the planner stops sending it.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_SharedDevice_SetBudgetApplied()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            HiveTestHost Host() => new("test", 12 * GBx, Array.Empty<string>(), TimeSpan.Zero) { DeviceId = "gpu0", DeviceTotalBytes = 12 * GBx, SupportsSetBudget = true };
+            var g = new Gate();
+            var a = await NewGateMemberAsync("A", ka, await V(), Host());
+            var b = await NewGateMemberAsync("B", kb, await V(), Host());
+            g.Members.Add(a); g.Members.Add(b);
+            try
+            {
+                await LinkAsync(g, a, b);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var by = DateTime.UtcNow.AddSeconds(20);
+                while ((a.Host.BudgetBytes != 6 * GBx || b.Host.BudgetBytes != 6 * GBx) && DateTime.UtcNow < by) await Task.Delay(100);
+                Expect(a.Host.BudgetBytes == 6 * GBx && b.Host.BudgetBytes == 6 * GBx, $"expected both shares at 6 GB, got A {a.Host.BudgetBytes / GBx} GB, B {b.Host.BudgetBytes / GBx} GB");
+                await Task.Delay(3000); // several more plans: the shares are now advertised, so no further SetBudget
+                Expect(a.Host.BudgetsSet.Count == 1 && b.Host.BudgetsSet.Count == 1, $"SetBudget repeated: A {a.Host.BudgetsSet.Count}, B {b.Host.BudgetsSet.Count}");
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
         private static async Task<T> Within<T>(Task<T> task, int ms, string what)
         {
             if (await Task.WhenAny(task, Task.Delay(ms)) != task) throw new Exception($"timed out after {ms} ms waiting for {what}");
