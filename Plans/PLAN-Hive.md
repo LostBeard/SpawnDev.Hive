@@ -175,6 +175,8 @@ Data-channel rules (Tuvok, 2026-11-29):
 - 0x200-0x2FF: SpawnGen remote slices (M4; Lore's schema, proposed 0x200 SliceRequest, 0x201 SliceResult, 0x202 Cancel, 0x203 SliceError).
 - 0x300-0x3FF: Swarm benches and demos only (`/bench-hidden` uses 0x300-0x303); never in a product hive.
 
+**Two-machine tracker (Seven, 2026-11-30):** self-host `SpawnDev.RTC.ServerApp` on one hive machine; do not use a public tracker. A public tracker is an outside dependency in a gate, and it sees every SDP: LAN addresses and DTLS fingerprints. Swarm's handshake stops it impersonating a peer, but not from collecting those. Start it with `dotnet run -c Release --no-launch-profile` (or set `ASPNETCORE_URLS=http://0.0.0.0:5590`): a plain `dotnet run` takes launchSettings' `http://localhost:5590` and is unreachable from the other machine. Allow inbound TCP 5590 on that machine's firewall. Desktop peers use `ws://<host-LAN-IP>:5590/announce`. Browser peers on an https page need `wss://` (TLS via `ASPNETCORE_URLS` with a certificate, or a reverse proxy). Peers on one LAN connect over host candidates with no STUN; across networks, ServerApp's built-in STUN/TURN (`RTC:StunTurn`) is there.
+
 M4 rides `SwarmSession.Register` / `SendAsync` directly, not `AiWireFrame`: tensors stay binary on `swarm-bulk` (Rule 4). Known gap: in the browser, Swarm hands payloads to .NET as `byte[]`, so a received tensor takes one host copy before the GPU upload; a JS-backed payload would be an RTC/Swarm library change (Seven), taken if the copy shows up.
 
 SpawnGen note: `PromptExecutor` copies with `ToHostAsync` before nodes that are not marked `[DeviceTensors]`. A remote node must be a device-tensor boundary, so that host copy never happens on the way out.
@@ -326,6 +328,14 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
     - **The M4 peer contract:** the peer runs `PromptJson.Parse(slice)` with `OutputNodeIds = [cut node]` and returns that node's output tensors. The requester passes them back as `ProvidedOutputs`.
     - **Zero-copy receive, proven (Lore, SpawnGen 867b08a):** `ProvidedOutputs` already takes a device-backed tensor. The received bytes are uploaded to a GPU buffer, wrapped with `LatentBatch.FromDevice(shape, buffer)` (`ImageBatch` and `MaskBatch` have `FromDevice` too), and provided. The picture is bit-identical (0 values differ), and only the VAE, decode and output nodes run. So the browser path is received bytes -> GPU buffer -> `FromDevice` -> `ProvidedOutputs`, with no .NET `float[]`. The executor never frees provided tensors, so the hive disposes that buffer after the run.
   - **Remote gate:** the slice plus its external tensors go to a hive peer on the same backend, and the LATENT comes back byte-identical to the local run.
+    - **One PC, real sessions: PASSED 2026-11-30 (Lore, SpawnGen 97df2a3, Swarm 0.2.3 `SwarmLink`).**
+      - An Anima KSampler slice (6 nodes) went over real RTC sessions (DTLS, swarm-ctl + swarm-bulk, the real handshake) to a `SlicePeer` with its own runtime on the RX 590 (OpenCL).
+      - Results: round trip 23.6 s; the LATENT came back identical to the local slice (0 values differ); the spliced picture matches the plain run (0 of 196,608 values differ).
+      - Red check: one received value corrupted makes 1 latent value differ and moves 195,316 picture values.
+      - Also over real sessions: a backend mismatch is refused; a cancel stops the peer and frees it for the next slice; a dropped peer connection fails the pending slice with "closed".
+      - Wire: types 0x200 SliceRequest / 0x201 SliceResult on swarm-bulk, 0x202 Cancel / 0x203 SliceError on swarm-ctl, all canonical-encoded.
+      - The red check also caught a SpawnGen executor bug (fixed, tested): on a warm executor, a node downstream of a provided output was served from the plain run's cache.
+    - **Next: two machines through a tracker.** Byte-identical results need the same backend on both ends, and only NV1080 has the RX 590. So the cross-machine run is a CPU slice, or a GPU slice to a machine with a matching backend. Tracker: a self-hosted SpawnDev.RTC.ServerApp on one of the two machines (see the M4 note under Wire protocol), not a public tracker.
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
