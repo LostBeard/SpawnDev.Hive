@@ -189,7 +189,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 }
                 var skills = new[] { new HiveSkill("s1", new[] { new HiveModel("s1", 6 * GBx) }), new HiveSkill("s2", new[] { new HiveModel("s2", 6 * GBx) }) };
                 // Sessions form through the tracker; the first picks wait for them and for the first placement.
-                var reqs = Enumerable.Range(0, 12).Select(i => (g.Members[i % 3], skills[i % 2])).ToList();
+                // Every member asks for BOTH skills (member and skill indices must not move together, or a placement that happens to
+                // put each skill on the member asking for it serves everything locally: seen in a release gate, 2026-11-30).
+                var reqs = Enumerable.Range(0, 12).Select(i => (g.Members[i % 3], skills[(i / 3) % 2])).ToList();
                 var first = await BurstAsync(g, reqs, 100, 150);
                 Expect(first.Count == 12, "requests lost before the kill");
                 // Two 6 GB skills at low demand get one peer each, so at least one member lacks each skill: requests MUST cross a session.
@@ -201,9 +203,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 await connectors[victim.Name].DisposeAsync();
                 victim.Node.Dispose(); victim.Coordinator.Dispose();
                 var survivors = g.Members.Where(m => !m.Killed).ToArray();
-                var reqs2 = Enumerable.Range(0, 10).Select(i => (survivors[i % survivors.Length], skills[i % 2])).ToList();
+                var reqs2 = Enumerable.Range(0, 12).Select(i => (survivors[i % survivors.Length], skills[(i / survivors.Length) % 2])).ToList();
                 var after = await BurstAsync(g, reqs2, 100, 150);
-                Expect(after.Count == 10 && after.All(by => by != victim.Name), $"after {victim.Name} died: served by {string.Join(",", after)}");
+                Expect(after.Count == 12 && after.All(by => by != victim.Name), $"after {victim.Name} died: served by {string.Join(",", after)}");
                 Expect(reqs2.Zip(after, (r, by) => r.Item1.Name != by).Any(x => x), $"after the kill no request crossed a session ({string.Join(",", after)})");
             }
             catch (Exception ex)
