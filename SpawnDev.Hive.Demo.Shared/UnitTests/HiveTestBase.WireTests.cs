@@ -61,7 +61,8 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
         /// <summary>
         /// Malformed messages are refused with CanonicalFormatException: truncated, with trailing bytes, one message type decoded as
-        /// another (domain tags), an enum out of range, a directive id that is not 16 bytes, and a skill listed twice in a placement.
+        /// another (domain tags), a directive id that is not 16 bytes, and a skill listed twice in a placement. (An unknown ENUM value is
+        /// not malformed since wire version 2: see <see cref="Wire_V2_UnknownExtensionsAndValues_Tolerated"/>.)
         /// </summary>
         [TestMethod]
         public void Wire_Malformed_Refused()
@@ -71,16 +72,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Throws<CanonicalFormatException>(() => HiveWire.DecodeDirective(dir.Concat(new byte[] { 0 }).ToArray()), "trailing byte");
             Throws<CanonicalFormatException>(() => HiveWire.DecodeAck(dir), "a directive decoded as an ack");
 
-            var bad = (byte[])dir.Clone();
-            var idEnd = FindSubsequence(bad, Id16) + 16;
-            bad[idEnd] = 9; // the kind byte follows the 16-byte id; 9 is not a HiveDirectiveKind
-            Throws<CanonicalFormatException>(() => HiveWire.DecodeDirective(bad), "directive kind out of range");
 
-            var shortId = new CanonicalWriter().Tag("spawndev.hive/directive-ack/v1").Bytes(new byte[8]).U8(1).I64(0).String("").List(Array.Empty<string>(), (w, s) => w.String(s)).ToArray();
+            var shortId = new CanonicalWriter().Tag("spawndev.hive/directive-ack/v2").Bytes(new byte[8]).U8(1).I64(0).String("").List(Array.Empty<string>(), (w, s) => w.String(s)).Extensions(null).ToArray();
             Throws<CanonicalFormatException>(() => HiveWire.DecodeAck(shortId), "an 8-byte directive id");
 
-            var dup = new CanonicalWriter().Tag("spawndev.hive/placement/v1").U64(1).U64(1)
-                .List(new[] { "chat", "chat" }, (w, k) => w.String(k).List(new[] { "p" }, (w2, p) => w2.String(p))).ToArray();
+            var dup = new CanonicalWriter().Tag("spawndev.hive/placement/v2").U64(1).U64(1)
+                .List(new[] { "chat", "chat" }, (w, k) => w.String(k).List(new[] { "p" }, (w2, p) => w2.String(p))).Extensions(null).ToArray();
             Throws<CanonicalFormatException>(() => HiveWire.DecodePlacement(dup), "a skill twice in a placement");
         }
 
@@ -100,6 +97,30 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(HiveNode.SupersedesPlacement(P(1, 20), "b", P(1, 2), "a"), "a different coordinator in the same term must win (b planned alone up to 20)");
             Expect(HiveNode.SupersedesPlacement(P(1, 20), "b", P(2, 1), "a"), "a higher term wins");
             Expect(!HiveNode.SupersedesPlacement(P(3, 1), "b", P(2, 99), "a"), "an older term never wins");
+        }
+
+        /// <summary>
+        /// Wire version 2 forward compatibility: a directive carrying extension tags this version does not know decodes (the tags are
+        /// skipped); a directive kind and an ack status from a newer peer decode as their raw values instead of throwing (the node then
+        /// refuses or treats them as failed); the advert carries the wire version and its feature list.
+        /// </summary>
+        [TestMethod]
+        public void Wire_V2_UnknownExtensionsAndValues_Tolerated()
+        {
+            var future = new[] { new CanonicalExtension(5, new byte[] { 1, 2, 3 }), new CanonicalExtension(900, new byte[] { 4 }) };
+            var dir = new CanonicalWriter().Tag("spawndev.hive/directive/v2").U64(3).U64(4).Bytes(Id16).U8(9).String("chat")
+                .List(new[] { "chat" }, (w, k) => w.String(k)).Optional<HiveSkill>(null, (w, s) => { }).Optional<IReadOnlyList<string>>(null, (w, l) => { })
+                .Extensions(future).ToArray();
+            var m = HiveWire.DecodeDirective(dir);
+            Expect(m.Term == 3 && m.PlanSeq == 4 && m.SkillKey == "chat" && (int)m.Kind == 9, $"a directive with unknown extensions and kind 9 must decode (kind {(int)m.Kind})");
+
+            var ack = new CanonicalWriter().Tag("spawndev.hive/directive-ack/v2").Bytes(Id16).U8(7).I64(0).String("").List(Array.Empty<string>(), (w, s) => w.String(s))
+                .Extensions(future).ToArray();
+            Expect((int)HiveWire.DecodeAck(ack).Status == 7, "an ack status from a newer peer must decode as its raw value");
+
+            var advert = HiveWire.DecodeAdvert(HiveWire.Encode(new HiveAdvert(1, "cuda", 1, Array.Empty<HiveResidentModel>(), Array.Empty<string>(), 0,
+                new Dictionary<string, double>(), 1, true, Array.Empty<string>(), Features: new[] { "set-budget" })));
+            Expect(advert.WireVersion == HiveWire.Version && HiveWire.Version == 2 && advert.Features!.SequenceEqual(new[] { "set-budget" }), "advert wire version / features");
         }
 
         private static int FindSubsequence(byte[] hay, byte[] needle)

@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.1.2</Version>
+		<Version>0.2.0</Version>
 		<PackageId>SpawnDev.Hive</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
@@ -12,13 +12,13 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<PackageReleaseNotes>v0.1.2 - Placements from a different coordinator in the same term win (two members can coordinate one term before the lease converges). Wire-compatible. v0.1.1 - A HiveNode may have no host (a member that only sends requests): it is never placed on, but it routes and can coordinate. v0.1.0 - First release (early, M2): HivePlanner (pure, deterministic placement of model sets by estimated completion time over each peer's whole queue, budgets with named evictions, stability, hot-skill redundancy, required backends); the Hive wire 0x400-0x4FF; HiveNode (advertise, carry out directives, route requests, and plan on the Swarm lease holder). Desktop and browser.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.2.0 - BREAKING (whole hive upgrades together): Hive wire version 2, forward-compatible from now on. Every message ends with a Swarm extension list (unknown tags skipped); unknown directive kinds are refused, unknown ack statuses count as failed, unknown model states as loading, unknown fit modes as unplaceable; the advert carries the wire version and a feature list; HiveNode reserves 0x400-0x4FF so an unknown Hive message type is ignored. On SpawnDev.Swarm 0.2.5. v0.1.2 - Placements from a different coordinator in the same term win (two members can coordinate one term before the lease converges). Wire-compatible. v0.1.1 - A HiveNode may have no host (a member that only sends requests): it is never placed on, but it routes and can coordinate. v0.1.0 - First release (early, M2): HivePlanner (pure, deterministic placement of model sets by estimated completion time over each peer's whole queue, budgets with named evictions, stability, hot-skill redundancy, required backends); the Hive wire 0x400-0x4FF; HiveNode (advertise, carry out directives, route requests, and plan on the Swarm lease holder). Desktop and browser.</PackageReleaseNotes>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.2.4" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.2.5" />
 	</ItemGroup>
 
 	<ItemGroup>

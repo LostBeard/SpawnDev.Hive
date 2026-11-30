@@ -220,6 +220,64 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Wire version 2 on live sessions: a directive of a kind this member does not know (from a newer coordinator) is answered
+        /// Refused("unsupported ..."), and a Hive message type it does not know is dropped and counted; neither closes the session.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_UnknownDirectiveKindAndType_SessionStaysUp()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var g = new Gate();
+            var a = await NewGateMemberAsync("A", ka, await V(), new HiveTestHost("test", 12 * GBx, Array.Empty<string>(), TimeSpan.Zero));
+            var b = await NewGateMemberAsync("B", kb, await V(), new HiveTestHost("test", 12 * GBx, Array.Empty<string>(), TimeSpan.Zero));
+            g.Members.Add(a); g.Members.Add(b);
+            var acked = new TaskCompletionSource<HiveDirectiveAck>(TaskCreationOptions.RunContinuationsAsynchronously);
+            b.Node.AckSent += (m, ack) => { if ((int)m.Kind == 9) acked.TrySetResult(ack); };
+            try
+            {
+                await LinkAsync(g, a, b);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var agreeBy = DateTime.UtcNow.AddSeconds(20);
+                while (!(a.Coordinator.IsCoordinator && b.Coordinator.Coordinator is byte[] c && c.AsSpan().SequenceEqual(ka.PublicKey)))
+                {
+                    if (DateTime.UtcNow > agreeBy) throw new Exception("A and B did not agree on A as the lease holder");
+                    await Task.Delay(100);
+                }
+                var sessionToB = a.Links[0].A;
+                var directive = new CanonicalWriter().Tag("spawndev.hive/directive/v2").U64(a.Coordinator.Term).U64(1).Bytes(Guid.NewGuid().ToByteArray()).U8(9).String("chat")
+                    .List(new[] { "chat" }, (w, k) => w.String(k)).Optional<HiveSkill>(null, (w, s) => { }).Optional<IReadOnlyList<string>>(null, (w, l) => { })
+                    .Extensions(null).ToArray();
+                await sessionToB.SendAsync(Wire.HiveWireTypes.Directive, directive);
+                var ack = await Within(acked.Task, 10000, "B's answer to a directive of kind 9");
+                Expect(ack.Status == Wire.HiveAckStatus.Refused && ack.Reason.Contains("unsupported"), $"expected Refused(unsupported ...), got {ack.Status} {ack.Reason}");
+                await sessionToB.SendAsync(0x4F7, new byte[] { 1 });
+                var sessionAtB = a.Links[0].B;
+                var by = DateTime.UtcNow.AddSeconds(10);
+                while (sessionAtB.IgnoredMessages < 1 && DateTime.UtcNow < by) await Task.Delay(50);
+                Expect(sessionAtB.IgnoredMessages == 1, $"B ignored {sessionAtB.IgnoredMessages} unknown Hive messages, expected 1");
+                Expect(!sessionAtB.Closed.IsCompleted && !sessionToB.Closed.IsCompleted, "a session closed on an unknown kind or type");
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
+        private static async Task<T> Within<T>(Task<T> task, int ms, string what)
+        {
+            if (await Task.WhenAny(task, Task.Delay(ms)) != task) throw new Exception($"timed out after {ms} ms waiting for {what}");
+            return await task;
+        }
+
+        /// <summary>
         /// A member with no host (it only sends requests: Lore's SpawnGen requester) is never placed on, yet routes requests and, holding
         /// the Swarm lease, plans for the hive. R (no host, ranked first, so it coordinates) and A (a host) over a real session: R's
         /// requests are served by A, and no placement ever names R.

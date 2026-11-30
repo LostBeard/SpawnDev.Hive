@@ -88,6 +88,9 @@ namespace SpawnDev.Hive
         /// <summary>Raised when this member receives a directive it accepted (before carrying it out).</summary>
         public event Action<HiveDirectiveMessage>? DirectiveReceived;
 
+        /// <summary>Tests: raised after this member answers a directive.</summary>
+        internal event Action<HiveDirectiveMessage, HiveDirectiveAck>? AckSent;
+
         /// <summary>Raised when a placement newer than the last one arrives.</summary>
         public event Action<HivePlacementMessage>? PlacementChanged;
 
@@ -104,6 +107,8 @@ namespace SpawnDev.Hive
             session.Register(HiveWireTypes.Directive, SwarmRole.Coordinator, m => Handle(() => OnDirective(peer, HiveWire.DecodeDirective(m.Payload))));
             session.Register(HiveWireTypes.Placement, SwarmRole.Coordinator, m => Handle(() => OnPlacement(peer, HiveWire.DecodePlacement(m.Payload))));
             session.Register(HiveWireTypes.AdvertRequest, SwarmRole.Coordinator, m => Handle(() => OnAdvertRequest(peer, HiveWire.DecodeAdvertRequest(m.Payload))));
+            // Hive's whole range: a Hive message type from a newer peer is dropped and counted, never a session close (wire version 2).
+            session.ReserveRange(0x400, 0x4FF);
             lock (_gate) _sessions[peer] = session;
             _ = session.Closed.ContinueWith(_ =>
             {
@@ -231,7 +236,8 @@ namespace SpawnDev.Hive
                 HiveHostResult r;
                 try
                 {
-                    if (_host == null) r = new HiveHostResult(HiveAckStatus.Refused, "this member hosts nothing");
+                    if (m.Kind is not (HiveDirectiveKind.Load or HiveDirectiveKind.Unload)) r = new HiveHostResult(HiveAckStatus.Refused, $"unsupported directive kind {(int)m.Kind}");
+                    else if (_host == null) r = new HiveHostResult(HiveAckStatus.Refused, "this member hosts nothing");
                     else if (m.Kind == HiveDirectiveKind.Load)
                     {
                         if (m.Skill == null) r = new HiveHostResult(HiveAckStatus.Failed, "a Load without its skill definition");
@@ -254,6 +260,7 @@ namespace SpawnDev.Hive
                 lock (_gate) _directivesSeen[key] = ack;
                 Volatile.Write(ref _advertDirty, true);
                 await SendToAsync(from, HiveWireTypes.DirectiveAck, HiveWire.Encode(ack));
+                AckSent?.Invoke(m, ack);
             });
         }
 
@@ -443,7 +450,8 @@ namespace SpawnDev.Hive
                 {
                     if (k.Peer != from || !v.Id.AsSpan().SequenceEqual(a.DirectiveId)) continue;
                     _pending.Remove(k);
-                    if (a.Status is HiveAckStatus.Failed or HiveAckStatus.Refused) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
+                    // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
+                    if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
                     _planDirty = true;
                 }
             }

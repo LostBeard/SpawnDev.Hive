@@ -151,6 +151,7 @@ namespace SpawnDev.Hive.Planning
         private static bool Fits(PeerWork w, HiveSkill s)
         {
             if (s.Models.Count == 0) return true;
+            if (s.FitMode is not (HiveFitMode.Sum or HiveFitMode.Turns)) return false; // a fit mode from a newer peer: not placeable here
             if (s.FitMode == HiveFitMode.Turns) return s.Models.Max(m => m.Bytes) <= w.Peer.BudgetBytes;
             var missing = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).Sum(m => m.Bytes);
             return missing <= w.FreeBytes + w.Evictable().Sum(r => r.Bytes);

@@ -34,8 +34,11 @@ namespace SpawnDev.Hive.Wire
     /// <param name="SpeedFactor">Relative speed until telemetry exists.</param>
     /// <param name="PluggedIn">Mains power.</param>
     /// <param name="FailedSkills">Skills whose last load failed (SpawnDev.AI's Failed assignments): unusable here for now.</param>
+    /// <param name="WireVersion">The sender's Hive wire version (<see cref="HiveWire.Version"/>), so a coordinator can say which wire a peer speaks.</param>
+    /// <param name="Features">Optional features the sender supports (a coordinator sends a feature's messages only to peers that list it).</param>
     public sealed record HiveAdvert(ulong Term, string Backend, long BudgetBytes, IReadOnlyList<HiveResidentModel> Resident, IReadOnlyList<string> Cached,
-        int QueueDepth, IReadOnlyDictionary<string, double> MeasuredSecondsPerRequest, double SpeedFactor, bool PluggedIn, IReadOnlyList<string> FailedSkills);
+        int QueueDepth, IReadOnlyDictionary<string, double> MeasuredSecondsPerRequest, double SpeedFactor, bool PluggedIn, IReadOnlyList<string> FailedSkills,
+        int WireVersion = HiveWire.Version, IReadOnlyList<string>? Features = null);
 
     /// <summary>A router's demand report.</summary>
     /// <param name="Skills">Demand per skill over the report window.</param>
@@ -84,22 +87,32 @@ namespace SpawnDev.Hive.Wire
     /// <summary>Encodes and decodes the Hive core messages in Swarm's canonical form, each with its own domain tag.</summary>
     public static class HiveWire
     {
+        /// <summary>
+        /// The Hive wire version. 2 (Hive 0.2.0): every message ends with a Swarm extension list (unknown tags skipped); a value a newer
+        /// peer may add (a directive kind, an ack status, a model state, a fit mode) decodes without throwing and is handled
+        /// conservatively; the advert carries this version and a feature list; HiveNode reserves 0x400-0x4FF on every session, so an
+        /// unknown Hive message type is dropped, not a session close. Version 1 (0.1.x) had none of this and does not interoperate.
+        /// </summary>
+        public const int Version = 2;
+
         /// <summary>The largest Hive core message accepted.</summary>
         public const int MaxMessageBytes = 1024 * 1024;
 
-        private const string AdvertTag = "spawndev.hive/advert/v1";
-        private const string DemandTag = "spawndev.hive/demand/v1";
-        private const string DirectiveTag = "spawndev.hive/directive/v1";
-        private const string AckTag = "spawndev.hive/directive-ack/v1";
-        private const string PlacementTag = "spawndev.hive/placement/v1";
-        private const string AdvertRequestTag = "spawndev.hive/advert-request/v1";
+        private const string AdvertTag = "spawndev.hive/advert/v2";
+        private const string DemandTag = "spawndev.hive/demand/v2";
+        private const string DirectiveTag = "spawndev.hive/directive/v2";
+        private const string AckTag = "spawndev.hive/directive-ack/v2";
+        private const string PlacementTag = "spawndev.hive/placement/v2";
+        private const string AdvertRequestTag = "spawndev.hive/advert-request/v2";
 
         // Fractional values travel as millionths, so encoding is exact and platform-independent.
         private static long Micro(double v) => double.IsFinite(v) ? (long)Math.Round(v * 1e6) : throw new ArgumentOutOfRangeException(nameof(v), "not finite");
         private static double FromMicro(long v) => v / 1e6;
 
-        private static T Enum<T>(byte b, int count) where T : struct, System.Enum =>
-            b < count ? (T)(object)(int)b : throw new CanonicalFormatException($"{typeof(T).Name} value {b} is out of range.");
+        // Enum values travel as their byte and are NOT range-checked: a value a newer peer adds must not close the session. Each user
+        // treats an unknown value conservatively (an unknown directive kind is refused, an unknown ack status counts as failed, an unknown
+        // model state as loading, an unknown fit mode as unplaceable).
+        private static T Raw<T>(byte b) where T : struct, System.Enum => (T)(object)(int)b;
 
         private static CanonicalReader Reader(ReadOnlyMemory<byte> data, string tag) => new CanonicalReader(data, MaxMessageBytes).ExpectTag(tag);
 
@@ -112,7 +125,7 @@ namespace SpawnDev.Hive.Wire
         private static HiveSkill ReadSkill(CanonicalReader r) => new(
             r.String(),
             r.List(r2 => new HiveModel(r2.String(), r2.I64())),
-            Enum<HiveFitMode>(r.U8(), 2),
+            Raw<HiveFitMode>(r.U8()),
             r.OptionalRef(r2 => r2.String()));
 
         /// <summary>Encodes an advert.</summary>
@@ -124,6 +137,8 @@ namespace SpawnDev.Hive.Wire
             .List(a.MeasuredSecondsPerRequest.OrderBy(p => p.Key, StringComparer.Ordinal).ToList(), (w, p) => w.String(p.Key).I64(Micro(p.Value)))
             .I64(Micro(a.SpeedFactor)).Bool(a.PluggedIn)
             .List(a.FailedSkills, (w, f) => w.String(f))
+            .U16((ushort)a.WireVersion).List(a.Features ?? Array.Empty<string>(), (w, f) => w.String(f))
+            .Extensions(null)
             .ToArray();
 
         /// <summary>Decodes an advert; throws <see cref="CanonicalFormatException"/> on anything malformed.</summary>
@@ -131,12 +146,14 @@ namespace SpawnDev.Hive.Wire
         {
             var r = Reader(data, AdvertTag);
             var a = new HiveAdvert(r.U64(), r.String(), r.I64(),
-                r.List(r2 => new HiveResidentModel(r2.String(), r2.I64(), Enum<HiveModelState>(r2.U8(), 2), r2.Bool(), (int)Math.Min(int.MaxValue, r2.U32()), r2.I64())),
+                r.List(r2 => new HiveResidentModel(r2.String(), r2.I64(), Raw<HiveModelState>(r2.U8()), r2.Bool(), (int)Math.Min(int.MaxValue, r2.U32()), r2.I64())),
                 r.List(r2 => r2.String()),
                 (int)Math.Min(int.MaxValue, r.U32()),
                 r.List(r2 => (Key: r2.String(), Value: FromMicro(r2.I64()))).ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal),
                 FromMicro(r.I64()), r.Bool(),
-                r.List(r2 => r2.String()));
+                r.List(r2 => r2.String()),
+                r.U16(), r.List(r2 => r2.String()));
+            r.Extensions();
             r.End();
             return a;
         }
@@ -145,6 +162,7 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HiveDemandReport d) => new CanonicalWriter().Tag(DemandTag)
             .List(d.Skills, (w, s) => { WriteSkill(w, s.Skill); w.I64(Micro(s.RequestsPerSecond)).I64(Micro(s.ExpectedSecondsPerRequest)); })
             .Bool(d.Urgent)
+            .Extensions(null)
             .ToArray();
 
         /// <summary>Decodes a demand report.</summary>
@@ -152,6 +170,7 @@ namespace SpawnDev.Hive.Wire
         {
             var r = Reader(data, DemandTag);
             var d = new HiveDemandReport(r.List(r2 => new HiveSkillDemand(ReadSkill(r2), FromMicro(r2.I64()), FromMicro(r2.I64()))), r.Bool());
+            r.Extensions();
             r.End();
             return d;
         }
@@ -165,6 +184,7 @@ namespace SpawnDev.Hive.Wire
                 .List(m.Models, (w, k) => w.String(k))
                 .Optional(m.Skill, WriteSkill)
                 .Optional(m.MayEvict, (w, l) => w.List(l, (w2, k) => w2.String(k)))
+                .Extensions(null)
                 .ToArray();
         }
 
@@ -174,8 +194,9 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, DirectiveTag);
             var term = r.U64(); var seq = r.U64(); var id = r.Bytes();
             if (id.Length != 16) throw new CanonicalFormatException("A directive id is 16 bytes.");
-            var m = new HiveDirectiveMessage(term, seq, id, Enum<HiveDirectiveKind>(r.U8(), 2), r.String(), r.List(r2 => r2.String()),
+            var m = new HiveDirectiveMessage(term, seq, id, Raw<HiveDirectiveKind>(r.U8()), r.String(), r.List(r2 => r2.String()),
                 r.OptionalRef(ReadSkill), r.OptionalRef(r2 => (IReadOnlyList<string>)r2.List(r3 => r3.String())));
+            r.Extensions();
             r.End();
             return m;
         }
@@ -187,6 +208,7 @@ namespace SpawnDev.Hive.Wire
             return new CanonicalWriter().Tag(AckTag)
                 .Bytes(a.DirectiveId).U8((byte)a.Status).I64(Micro(a.Progress)).String(a.Reason)
                 .List(a.Needs, (w, k) => w.String(k))
+                .Extensions(null)
                 .ToArray();
         }
 
@@ -196,7 +218,8 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, AckTag);
             var id = r.Bytes();
             if (id.Length != 16) throw new CanonicalFormatException("A directive id is 16 bytes.");
-            var a = new HiveDirectiveAck(id, Enum<HiveAckStatus>(r.U8(), 4), FromMicro(r.I64()), r.String(), r.List(r2 => r2.String()));
+            var a = new HiveDirectiveAck(id, Raw<HiveAckStatus>(r.U8()), FromMicro(r.I64()), r.String(), r.List(r2 => r2.String()));
+            r.Extensions();
             r.End();
             return a;
         }
@@ -205,6 +228,7 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HivePlacementMessage p) => new CanonicalWriter().Tag(PlacementTag)
             .U64(p.Term).U64(p.PlanSeq)
             .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
+            .Extensions(null)
             .ToArray();
 
         /// <summary>Decodes a placement.</summary>
@@ -213,6 +237,7 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, PlacementTag);
             var term = r.U64(); var seq = r.U64();
             var entries = r.List(r2 => (Key: r2.String(), Peers: (IReadOnlyList<string>)r2.List(r3 => r3.String())));
+            r.Extensions();
             r.End();
             var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (k, v) in entries)
@@ -221,13 +246,14 @@ namespace SpawnDev.Hive.Wire
         }
 
         /// <summary>Encodes an advert request.</summary>
-        public static byte[] EncodeAdvertRequest(ulong term) => new CanonicalWriter().Tag(AdvertRequestTag).U64(term).ToArray();
+        public static byte[] EncodeAdvertRequest(ulong term) => new CanonicalWriter().Tag(AdvertRequestTag).U64(term).Extensions(null).ToArray();
 
         /// <summary>Decodes an advert request: the requesting coordinator's term.</summary>
         public static ulong DecodeAdvertRequest(ReadOnlyMemory<byte> data)
         {
             var r = Reader(data, AdvertRequestTag);
             var term = r.U64();
+            r.Extensions();
             r.End();
             return term;
         }

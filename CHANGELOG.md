@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 (2026-11-30)
+
+**BREAKING: does not interoperate with 0.1.x. The whole hive upgrades together**, together with SpawnDev.AI's 0x100 and
+SpawnGen's 0x200 wire changes. On SpawnDev.Swarm 0.2.5.
+
+Hive wire version 2 makes this the LAST such break. In 0.1.x a new field, enum value or message type closed the session in a
+mixed-version hive (a decoder throw closes it, and so does an unregistered type):
+- Every Hive message ends with a Swarm extension list. Unknown tags are skipped. Domain tags are now `/v2`.
+- Enum values a newer peer may add decode as their raw value instead of throwing:
+  - an unknown directive kind is answered `Refused("unsupported directive kind N")`;
+  - an unknown ack status counts as failed (that peer and skill are not used for a while);
+  - an unknown model state is treated as loading (never evicted);
+  - an unknown fit mode is not placeable.
+- The advert carries `WireVersion` (2) and `Features`, so a coordinator can send a feature's messages (such as the coming
+  SetBudget) only to peers that list it.
+- `HiveNode.Attach` reserves 0x400-0x4FF on the session (`SwarmSession.ReserveRange`), so an unknown Hive message type is dropped
+  and counted, never a session close.
+
+Tests `Wire_V2_UnknownExtensionsAndValues_Tolerated` and `Node_UnknownDirectiveKindAndType_SessionStaysUp` (live sessions: a
+kind-9 directive is refused, and an unknown 0x4F7 is ignored, with both sessions still up). Red checks: range-checked enums,
+the range not reserved, unknown kinds run as known, and extensions not read each fail them.
+
 ## 0.1.2 (2026-11-30)
 
 Wire-compatible with 0.1.0 and 0.1.1.
