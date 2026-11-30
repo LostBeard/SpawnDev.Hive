@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-11-30)
+
+- **A member may have no host** (`new HiveNode(coordinator, key, host: null)`): it only sends requests (Lore's SpawnGen
+  requester). It never advertises, so the planner never places on it, but it routes, reports demand, and can hold the Swarm
+  lease and plan. A directive that reaches it anyway is refused. Test `Hive_RequesterOnlyMember_RoutesButIsNeverPlaced`
+  (red check: a host-less member that advertises is placed on).
+
 ## 0.1.0 (2026-11-30)
 
 First release, early (PLAN-Hive milestone M2). On SpawnDev.Swarm 0.2.4.

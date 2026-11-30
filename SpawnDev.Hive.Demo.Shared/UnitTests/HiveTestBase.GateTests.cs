@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using SpawnDev.Hive.Planning;
+using SpawnDev.Hive.Wire;
 using SpawnDev.Swarm.Canonical;
 using SpawnDev.Swarm.Coordination;
 using SpawnDev.Swarm.Identity;
@@ -139,6 +140,58 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         private static string Ids(Gate g, IEnumerable<string> ids) => string.Join(",", ids.Select(id => g.Members.FirstOrDefault(m => m.Node.SelfId == id)?.Name ?? id[..8]));
+
+        /// <summary>
+        /// A member with no host (it only sends requests: Lore's SpawnGen requester) is never placed on, yet routes requests and, holding
+        /// the Swarm lease, plans for the hive. R (no host, ranked first, so it coordinates) and A (a host) over a real session: R's
+        /// requests are served by A, and no placement ever names R.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Hive_RequesterOnlyMember_RoutesButIsNeverPlaced()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var kr = await SwarmKey.GenerateAsync(Crypto);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(kr.PublicKey, SwarmRole.Coordinator, 50, "R", 1), new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 10, "A", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var g = new Gate();
+            var hostA = new HiveTestHost("test", 12 * GBx, new[] { "s1" }, TimeSpan.FromMilliseconds(200));
+            var a = await NewGateMemberAsync("A", ka, await V(), hostA);
+            var vr = await V();
+            var coordR = new SwarmCoordinator(Crypto, kr, vr, GateLease);
+            var nodeR = new HiveNode(coordR, kr.PublicKey, host: null, new HiveNodeOptions
+            {
+                AdvertInterval = TimeSpan.FromSeconds(1), DemandInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromSeconds(1),
+                AdvertWait = TimeSpan.FromSeconds(1), PickTimeout = TimeSpan.FromSeconds(25),
+            });
+            // R's host is never used: the member record needs one, so it gets an empty stand-in the test never serves from.
+            var r = new GateMember { Name = "R", Key = kr, Verifier = vr, Coordinator = coordR, Host = new HiveTestHost("none", 0, Array.Empty<string>(), TimeSpan.Zero), Node = nodeR };
+            g.Members.Add(r); g.Members.Add(a);
+            var placements = new List<HivePlacementMessage>();
+            nodeR.PlacementChanged += p => { lock (placements) placements.Add(p); };
+            try
+            {
+                await LinkAsync(g, r, a);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var skill = new HiveSkill("s1", new[] { new HiveModel("s1", 4 * GBx) });
+                var served = await BurstAsync(g, Enumerable.Range(0, 6).Select(_ => (r, skill)), 100, 100);
+                Expect(served.All(by => by == "A"), $"every request should be served by A: {string.Join(",", served)}");
+                Expect(coordR.IsCoordinator, "R (ranked first) should hold the lease and plan");
+                lock (placements)
+                {
+                    Expect(placements.Count > 0, "R received no placement");
+                    Expect(placements.All(p => p.Placement.Values.All(peers => !peers.Contains(nodeR.SelfId))), "a placement named R, which hosts nothing");
+                }
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
 
         /// <summary>
         /// M2 gate (in process). Peers A, B, C serve three 6 GB skills on 12 GB budgets (at most two skills each). Then D joins while

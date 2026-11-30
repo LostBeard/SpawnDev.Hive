@@ -14,7 +14,7 @@ Status: early (M2). The placement planner, the Hive wire and `HiveNode` work ove
 
 ```csharp
 // Per member, alongside its SwarmCoordinator:
-var node = new HiveNode(swarmCoordinator, deviceKey.PublicKey, myHost); // myHost : IHiveSkillHost
+var node = new HiveNode(swarmCoordinator, deviceKey.PublicKey, myHost); // myHost : IHiveSkillHost; null for a member that only sends requests
 // For every session, before session.Start():
 swarmCoordinator.Attach(session);
 node.Attach(session);

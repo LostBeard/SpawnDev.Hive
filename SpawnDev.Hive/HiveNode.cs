@@ -53,7 +53,7 @@ namespace SpawnDev.Hive
     public sealed class HiveNode : IDisposable
     {
         private readonly SwarmCoordinator _coordinator;
-        private readonly IHiveSkillHost _host;
+        private readonly IHiveSkillHost? _host;
         private readonly HiveNodeOptions _o;
         private readonly object _gate = new();
         private readonly Dictionary<string, SwarmSession> _sessions = new(StringComparer.Ordinal);
@@ -61,14 +61,18 @@ namespace SpawnDev.Hive
         private Task? _loop;
         private static long Now => Environment.TickCount64;
 
-        /// <summary>Creates the node for this device.</summary>
-        public HiveNode(SwarmCoordinator coordinator, byte[] selfDevicePublicKey, IHiveSkillHost host, HiveNodeOptions? options = null)
+        /// <summary>
+        /// Creates the node for this device. Pass a null <paramref name="host"/> for a member that only sends requests (Lore's note,
+        /// 2026-11-30): it never advertises, so the planner never places a skill on it, but it routes, reports demand and can still hold
+        /// the Swarm lease and plan.
+        /// </summary>
+        public HiveNode(SwarmCoordinator coordinator, byte[] selfDevicePublicKey, IHiveSkillHost? host, HiveNodeOptions? options = null)
         {
             _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
-            _host = host ?? throw new ArgumentNullException(nameof(host));
+            _host = host;
             _o = options ?? new HiveNodeOptions();
             SelfId = Id(selfDevicePublicKey ?? throw new ArgumentNullException(nameof(selfDevicePublicKey)));
-            _host.Changed += () => Volatile.Write(ref _advertDirty, true);
+            if (_host != null) _host.Changed += () => Volatile.Write(ref _advertDirty, true);
             _coordinator.OnChanged += _ => Volatile.Write(ref _advertDirty, true);
         }
 
@@ -191,6 +195,7 @@ namespace SpawnDev.Hive
 
         private async Task SendAdvertAsync(string to, ulong term)
         {
+            if (_host == null) return; // a requester-only member offers nothing to place on
             var st = await _host.GetStateAsync();
             var advert = new HiveAdvert(term, st.Backend, st.BudgetBytes, st.Resident, st.Cached, st.QueueDepth, st.MeasuredSecondsPerRequest, st.SpeedFactor, st.PluggedIn, st.FailedSkills);
             await SendToAsync(to, HiveWireTypes.Advert, HiveWire.Encode(advert));
@@ -226,7 +231,8 @@ namespace SpawnDev.Hive
                 HiveHostResult r;
                 try
                 {
-                    if (m.Kind == HiveDirectiveKind.Load)
+                    if (_host == null) r = new HiveHostResult(HiveAckStatus.Refused, "this member hosts nothing");
+                    else if (m.Kind == HiveDirectiveKind.Load)
                     {
                         if (m.Skill == null) r = new HiveHostResult(HiveAckStatus.Failed, "a Load without its skill definition");
                         else
