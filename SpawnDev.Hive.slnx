@@ -4,5 +4,7 @@
   </Folder>
   <Project Path="SpawnDev.Hive/SpawnDev.Hive.csproj" />
   <Project Path="SpawnDev.Hive.Demo.Shared/SpawnDev.Hive.Demo.Shared.csproj" />
+  <Project Path="SpawnDev.Hive.Demo/SpawnDev.Hive.Demo.csproj" />
   <Project Path="SpawnDev.Hive.DemoConsole/SpawnDev.Hive.DemoConsole.csproj" />
+  <Project Path="PlaywrightMultiTest/PlaywrightMultiTest.csproj" />
 </Solution>
