@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<Version>0.1.0</Version>
+		<PackageId>SpawnDev.Hive</PackageId>
+		<Authors>LostBeard</Authors>
+		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+		<IsPackable>false</IsPackable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="SpawnDev.Hive.Demo.Shared" />
+	</ItemGroup>
+
+</Project>

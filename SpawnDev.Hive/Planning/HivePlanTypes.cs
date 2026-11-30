@@ -1,0 +1,111 @@
+namespace SpawnDev.Hive.Planning
+{
+    /// <summary>How a skill's models must fit on a peer (PLAN-Hive, M2 design, Lore's input).</summary>
+    public enum HiveFitMode
+    {
+        /// <summary>The models stay resident together (SpawnDev.AI): the bytes still missing must fit the free budget, after any named evictions.</summary>
+        Sum,
+        /// <summary>The host loads the models in turns and evicts for itself (SpawnGen on a small card): each model must fit the budget alone.</summary>
+        Turns,
+    }
+
+    /// <summary>One model a skill needs.</summary>
+    /// <param name="Key">The model's identity: its content id where known (SpawnGen's sha256), otherwise the host's resolved id (SpawnDev.AI's assignment id).</param>
+    /// <param name="Bytes">Expected bytes when resident.</param>
+    public sealed record HiveModel(string Key, long Bytes);
+
+    /// <summary>A placement unit: a set of models that must be on ONE peer, with how they fit and an optional backend requirement.</summary>
+    /// <param name="Key">The skill's id exactly as hosts report it.</param>
+    /// <param name="Models">The models, all placed on the same peer.</param>
+    /// <param name="FitMode">How the models must fit.</param>
+    /// <param name="RequiredBackend">When set, only a peer whose backend string equals it can serve the skill (byte-identical results).</param>
+    public sealed record HiveSkill(string Key, IReadOnlyList<HiveModel> Models, HiveFitMode FitMode = HiveFitMode.Sum, string? RequiredBackend = null);
+
+    /// <summary>A resident model's state on a peer.</summary>
+    public enum HiveModelState
+    {
+        /// <summary>Loaded and serving.</summary>
+        Ready,
+        /// <summary>Being loaded: counted as resident and never evicted (Data's finding C).</summary>
+        Loading,
+    }
+
+    /// <summary>A model resident on a peer, as its advert reports it.</summary>
+    /// <param name="Key">The model's key.</param>
+    /// <param name="Bytes">Its bytes.</param>
+    /// <param name="State">Ready or loading.</param>
+    /// <param name="Pinned">Pinned models are never evicted by the planner.</param>
+    /// <param name="Leases">Requests in flight; a model with leases is never evicted.</param>
+    /// <param name="LastUsedMs">When it was last used (the peer's monotonic milliseconds); lower is older, evicted first.</param>
+    public sealed record HiveResidentModel(string Key, long Bytes, HiveModelState State = HiveModelState.Ready, bool Pinned = false, int Leases = 0, long LastUsedMs = 0);
+
+    /// <summary>One online peer, from its advert and telemetry.</summary>
+    /// <param name="PeerId">The peer's id (its device key in hex); also the final tie-break.</param>
+    /// <param name="Backend">Its backend string (SpawnGen's <c>AcceleratorType/Name</c>).</param>
+    /// <param name="BudgetBytes">Its model budget.</param>
+    /// <param name="Resident">Its resident models.</param>
+    /// <param name="Cached">Keys of models on its disk or OPFS (no download needed).</param>
+    /// <param name="QueueDepth">Requests queued plus active on the WHOLE peer, all skills (one decode gate per peer: Data's finding B).</param>
+    /// <param name="MeasuredSecondsPerRequest">Telemetry: measured seconds per request, by skill key.</param>
+    /// <param name="SpeedFactor">Relative speed used until telemetry exists (1 = the demand's expected seconds).</param>
+    /// <param name="PluggedIn">Mains power (preferred over battery on a tie).</param>
+    public sealed record HivePeerState(string PeerId, string Backend, long BudgetBytes, IReadOnlyList<HiveResidentModel> Resident, IReadOnlyCollection<string> Cached,
+        int QueueDepth = 0, IReadOnlyDictionary<string, double>? MeasuredSecondsPerRequest = null, double SpeedFactor = 1.0, bool PluggedIn = true);
+
+    /// <summary>Demand for a skill, from the routers' reports.</summary>
+    /// <param name="Skill">The skill.</param>
+    /// <param name="RequestsPerSecond">Recent request rate; zero or a missing entry means no demand.</param>
+    /// <param name="ExpectedSecondsPerRequest">Expected seconds per request on a speed-1 peer, used until a peer has telemetry.</param>
+    public sealed record HiveSkillDemand(HiveSkill Skill, double RequestsPerSecond, double ExpectedSecondsPerRequest);
+
+    /// <summary>Everything the planner sees.</summary>
+    /// <param name="Peers">The ONLINE peers. A peer that left is simply absent, so its placements are dropped.</param>
+    /// <param name="Demand">Demand per skill.</param>
+    /// <param name="CurrentPlacement">The last plan's placement: skill key to peer ids.</param>
+    /// <param name="Retiring">The last plan's retiring entries (unplaced, not yet unloaded because busy): skill key to peer ids.</param>
+    /// <param name="Unusable">(peer, skill) pairs that refused or failed a load recently; never chosen.</param>
+    public sealed record HiveSnapshot(IReadOnlyList<HivePeerState> Peers, IReadOnlyList<HiveSkillDemand> Demand,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? CurrentPlacement = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? Retiring = null,
+        IReadOnlyCollection<(string PeerId, string SkillKey)>? Unusable = null);
+
+    /// <summary>What a directive asks a peer to do.</summary>
+    public enum HiveDirectiveKind
+    {
+        /// <summary>Load the skill's models (it may drop only the models named in <see cref="HiveDirective.MayEvict"/>).</summary>
+        Load,
+        /// <summary>Unload the listed models of the skill.</summary>
+        Unload,
+    }
+
+    /// <summary>A directive for one peer.</summary>
+    /// <param name="PeerId">The peer.</param>
+    /// <param name="Kind">Load or unload.</param>
+    /// <param name="SkillKey">The skill.</param>
+    /// <param name="Models">The model keys to load (those missing) or unload (those no other placed skill there needs).</param>
+    /// <param name="MayEvict">For a Load: the only models the host may drop to make room (Data's finding A). Empty otherwise.</param>
+    public sealed record HiveDirective(string PeerId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models, IReadOnlyList<string> MayEvict);
+
+    /// <summary>The planner's output.</summary>
+    /// <param name="Placement">Skill key to peer ids, best first: where routers send new requests.</param>
+    /// <param name="Retiring">Skill key to peer ids no longer placed but still busy: unloaded by a later plan once idle.</param>
+    /// <param name="Directives">Unloads first, then loads, in a deterministic order.</param>
+    public sealed record HivePlan(IReadOnlyDictionary<string, IReadOnlyList<string>> Placement, IReadOnlyDictionary<string, IReadOnlyList<string>> Retiring,
+        IReadOnlyList<HiveDirective> Directives);
+
+    /// <summary>Planner tuning.</summary>
+    public sealed class HivePlannerOptions
+    {
+        /// <summary>At most this many peers per skill.</summary>
+        public int MaxReplicas { get; init; } = 3;
+        /// <summary>A skill at or above this request rate gets at least two peers (redundancy).</summary>
+        public double HotRequestsPerSecond { get; init; } = 0.5;
+        /// <summary>The share of a peer's time the replica count aims to keep busy.</summary>
+        public double TargetUtilisation { get; init; } = 0.7;
+        /// <summary>A placed peer keeps a skill unless it is more than this many times slower than the best alternative (no flapping).</summary>
+        public double MoveFactor { get; init; } = 2.0;
+        /// <summary>Seconds per GB to load a cached model into memory (the completion-time penalty for "cached, not resident").</summary>
+        public double LoadSecondsPerGB { get; init; } = 2.0;
+        /// <summary>Seconds per GB to download a model the peer does not have.</summary>
+        public double DownloadSecondsPerGB { get; init; } = 30.0;
+    }
+}

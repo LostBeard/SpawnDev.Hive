@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path=".editorconfig" />
+  </Folder>
+  <Project Path="SpawnDev.Hive/SpawnDev.Hive.csproj" />
+  <Project Path="SpawnDev.Hive.Demo.Shared/SpawnDev.Hive.Demo.Shared.csproj" />
+  <Project Path="SpawnDev.Hive.DemoConsole/SpawnDev.Hive.DemoConsole.csproj" />
+</Solution>

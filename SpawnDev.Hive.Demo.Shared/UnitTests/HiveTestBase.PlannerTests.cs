@@ -1,0 +1,204 @@
+using SpawnDev.Hive.Planning;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.Hive.Demo.Shared.UnitTests
+{
+    /// <summary>
+    /// The planner's rules (PLAN-Hive, M2 design), one test per rule, each asserting the exact placement and directives. The planner
+    /// is a pure function, so these need no peers; the M2 gate runs it against real Swarm sessions.
+    /// </summary>
+    public abstract partial class HiveTestBase
+    {
+        private const long GB = 1_000_000_000;
+
+        private static HiveSkill Skill(string key, long bytes = 4 * GB) => new(key, new[] { new HiveModel(key, bytes) });
+
+        private static HivePeerState Peer(string id, long budget = 10 * GB, IEnumerable<HiveResidentModel>? resident = null, IEnumerable<string>? cached = null,
+            int queue = 0, double speed = 1.0, string backend = "cuda", IReadOnlyDictionary<string, double>? measured = null) =>
+            new(id, backend, budget, (resident ?? Array.Empty<HiveResidentModel>()).ToList(), (cached ?? Array.Empty<string>()).ToList(), queue, measured, speed);
+
+        private static HiveResidentModel Res(string key, long bytes = 4 * GB, bool pinned = false, int leases = 0, long lastUsed = 0, HiveModelState state = HiveModelState.Ready) =>
+            new(key, bytes, state, pinned, leases, lastUsed);
+
+        private static HiveSkillDemand Want(HiveSkill s, double rps = 0.1, double secs = 1.0) => new(s, rps, secs);
+
+        private static IReadOnlyDictionary<string, IReadOnlyList<string>> Placed(params (string Skill, string[] Peers)[] p) =>
+            p.ToDictionary(x => x.Skill, x => (IReadOnlyList<string>)x.Peers);
+
+        private static string Show(HivePlan plan) =>
+            "placement {" + string.Join("; ", plan.Placement.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key}: {string.Join(",", p.Value)}")) + "} " +
+            "retiring {" + string.Join("; ", plan.Retiring.Select(p => $"{p.Key}: {string.Join(",", p.Value)}")) + "} " +
+            "directives [" + string.Join("; ", plan.Directives.Select(d => $"{d.Kind} {d.SkillKey}@{d.PeerId} models={string.Join(",", d.Models)} mayEvict={string.Join(",", d.MayEvict)}")) + "]";
+
+        private static IReadOnlyList<string> On(HivePlan plan, string skill) => plan.Placement.TryGetValue(skill, out var p) ? p : Array.Empty<string>();
+
+        /// <summary>A peer that already holds the model gets the skill, and no load is sent.</summary>
+        [TestMethod]
+        public void Planner_ResidentPeer_ChosenWithoutLoad()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a"), Peer("b", resident: new[] { Res("chat") }), Peer("c") }, new[] { Want(chat) }));
+            Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected chat on b only: {Show(plan)}");
+            Expect(plan.Directives.Count == 0, $"expected no directives: {Show(plan)}");
+        }
+
+        /// <summary>Between two peers without the model, the one with it on disk wins over a download.</summary>
+        [TestMethod]
+        public void Planner_CachedPeer_PreferredOverDownload()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a"), Peer("b", cached: new[] { "chat" }) }, new[] { Want(chat) }));
+            Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected chat on b (cached): {Show(plan)}");
+            Expect(plan.Directives.Count == 1 && plan.Directives[0] is { Kind: HiveDirectiveKind.Load, PeerId: "b", SkillKey: "chat" }, $"expected one Load on b: {Show(plan)}");
+        }
+
+        /// <summary>A model that does not fit a peer's budget (and nothing there can be evicted) goes to a peer where it fits.</summary>
+        [TestMethod]
+        public void Planner_Budget_PlacesOnlyWhereItFits()
+        {
+            var big = Skill("big", 8 * GB);
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", budget: 6 * GB, cached: new[] { "big" }), Peer("b", budget: 12 * GB) }, new[] { Want(big) }));
+            Expect(On(plan, "big").SequenceEqual(new[] { "b" }), $"expected big on b (a's 6 GB budget cannot hold 8 GB): {Show(plan)}");
+        }
+
+        /// <summary>
+        /// To make room, the planner names idle, unpinned models with no demand, oldest first, and only as many as needed, in the
+        /// Load's mayEvict (Data's finding A). The others stay.
+        /// </summary>
+        [TestMethod]
+        public void Planner_Evicts_OldestIdleOnly_NamedInMayEvict()
+        {
+            var chat = Skill("chat", 4 * GB);
+            var a = Peer("a", budget: 10 * GB, cached: new[] { "chat" }, resident: new[] { Res("old", 3 * GB, lastUsed: 100), Res("older", 3 * GB, lastUsed: 50), Res("newest", 3 * GB, lastUsed: 900) });
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a }, new[] { Want(chat) }));
+            var load = plan.Directives.SingleOrDefault(d => d.Kind == HiveDirectiveKind.Load);
+            Expect(load != null && load.PeerId == "a", $"expected a Load on a: {Show(plan)}");
+            // 9 GB used of 10, 4 needed: free 1, so 3 GB must go: exactly the oldest ("older").
+            Expect(load!.MayEvict.SequenceEqual(new[] { "older" }), $"expected mayEvict [older] only: {Show(plan)}");
+        }
+
+        /// <summary>A pinned model, a model with requests in flight, and a model still loading are never named for eviction.</summary>
+        [TestMethod]
+        public void Planner_NeverEvicts_PinnedLeasedOrLoading()
+        {
+            var chat = Skill("chat", 4 * GB);
+            var a = Peer("a", budget: 10 * GB, cached: new[] { "chat" }, resident: new[]
+            {
+                Res("pinned", 3 * GB, pinned: true, lastUsed: 1), Res("busy", 3 * GB, leases: 1, lastUsed: 2), Res("loading", 3 * GB, lastUsed: 3, state: HiveModelState.Loading),
+            });
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, Peer("b", budget: 10 * GB) }, new[] { Want(chat) }));
+            Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected chat on b (nothing on a may be evicted): {Show(plan)}");
+            Expect(plan.Directives.All(d => d.MayEvict.Count == 0), $"nothing may be named for eviction: {Show(plan)}");
+        }
+
+        /// <summary>A peer that left is absent from the snapshot: its skill is placed again on a live peer.</summary>
+        [TestMethod]
+        public void Planner_DeadPeer_SkillPlacedAgain()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("b"), Peer("c", cached: new[] { "chat" }) }, new[] { Want(chat) }, Placed(("chat", new[] { "a" }))));
+            Expect(On(plan, "chat").SequenceEqual(new[] { "c" }), $"expected chat moved to c: {Show(plan)}");
+            Expect(plan.Directives.Any(d => d is { Kind: HiveDirectiveKind.Load, PeerId: "c" }), $"expected a Load on c: {Show(plan)}");
+        }
+
+        /// <summary>A placed peer keeps its skill when another is somewhat faster (no flapping), but loses it when another is more than MoveFactor faster.</summary>
+        [TestMethod]
+        public void Planner_Stability_KeepsUnlessMuchSlower()
+        {
+            var chat = Skill("chat");
+            var placed = Placed(("chat", new[] { "a" }));
+            var resident = new[] { Res("chat") };
+            // b is 1.5x faster than a (both idle): a keeps it.
+            var keep = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", resident: resident), Peer("b", resident: resident, speed: 1.5) }, new[] { Want(chat, rps: 0.1) }, placed));
+            Expect(On(keep, "chat").SequenceEqual(new[] { "a" }), $"1.5x faster is not enough to move: {Show(keep)}");
+            // b is 10x faster (a has 4 queued, b idle and faster): it moves.
+            var move = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", resident: resident, queue: 4), Peer("b", resident: resident, speed: 2.0) }, new[] { Want(chat, rps: 0.1) }, placed));
+            Expect(On(move, "chat").SequenceEqual(new[] { "b" }), $"10x faster must move it: {Show(move)}");
+        }
+
+        /// <summary>A hot skill is placed on two peers even when one could carry its load (redundancy).</summary>
+        [TestMethod]
+        public void Planner_HotSkill_GetsTwoPeers()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a"), Peer("b"), Peer("c") }, new[] { Want(chat, rps: 0.6, secs: 0.1) }));
+            Expect(On(plan, "chat").Count == 2, $"expected two peers for a hot skill: {Show(plan)}");
+        }
+
+        /// <summary>A skill whose demand stopped is unloaded where it is idle; a pinned model is left loaded; a busy one retires first.</summary>
+        [TestMethod]
+        public void Planner_NoDemand_UnloadsIdle_KeepsPinned_RetiresBusy()
+        {
+            var placed = Placed(("idle", new[] { "a" }), ("pinned", new[] { "a" }), ("busy", new[] { "b" }));
+            var plan = HivePlanner.Plan(new HiveSnapshot(
+                new[] { Peer("a", resident: new[] { Res("idle"), Res("pinned", pinned: true) }), Peer("b", resident: new[] { Res("busy", leases: 2) }) },
+                new[] { Want(Skill("idle"), rps: 0), Want(Skill("pinned"), rps: 0), Want(Skill("busy"), rps: 0) }, placed));
+            Expect(plan.Placement.Count == 0, $"nothing should stay placed: {Show(plan)}");
+            Expect(plan.Directives.Count == 1 && plan.Directives[0] is { Kind: HiveDirectiveKind.Unload, PeerId: "a", SkillKey: "idle" }, $"expected exactly Unload idle@a: {Show(plan)}");
+            Expect(plan.Retiring.TryGetValue("busy", out var r) && r.SequenceEqual(new[] { "b" }), $"expected busy retiring on b: {Show(plan)}");
+            // Next plan, once the busy model is idle: it is unloaded.
+            var next = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("b", resident: new[] { Res("busy") }) }, Array.Empty<HiveSkillDemand>(), Retiring: plan.Retiring));
+            Expect(next.Directives.Count == 1 && next.Directives[0] is { Kind: HiveDirectiveKind.Unload, PeerId: "b", SkillKey: "busy" }, $"expected Unload busy@b once idle: {Show(next)}");
+        }
+
+        /// <summary>A (peer, skill) pair that refused or failed a load is skipped.</summary>
+        [TestMethod]
+        public void Planner_UnusablePair_Skipped()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", cached: new[] { "chat" }), Peer("b") }, new[] { Want(chat) }, Unusable: new[] { ("a", "chat") }));
+            Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected b (a refused chat): {Show(plan)}");
+        }
+
+        /// <summary>
+        /// Capacity is per peer (Data's finding B): one decode gate serves all a peer's skills. Two busy skills both cached on one
+        /// peer are spread over two peers instead of stacked on the one that has them.
+        /// </summary>
+        [TestMethod]
+        public void Planner_PerPeerCapacity_SpreadsBusySkills()
+        {
+            var s1 = Skill("s1", 2 * GB);
+            var s2 = Skill("s2", 2 * GB);
+            // a has the bigger budget, so every tie-break favours it: only the per-peer load can send s2 to b.
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", budget: 20 * GB, cached: new[] { "s1", "s2" }), Peer("b", budget: 10 * GB, cached: new[] { "s1", "s2" }) },
+                new[] { Want(s1, rps: 0.3, secs: 2.0), Want(s2, rps: 0.29, secs: 2.0) }));
+            Expect(On(plan, "s1").Count == 1 && On(plan, "s2").Count == 1 && On(plan, "s1")[0] != On(plan, "s2")[0], $"expected s1 and s2 on different peers: {Show(plan)}");
+            // The peer's WHOLE queue counts: a is busy with another skill's 5 requests, so a new skill goes to idle b.
+            var busy = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", budget: 20 * GB, cached: new[] { "s1" }, resident: new[] { Res("other", 2 * GB) }, queue: 5), Peer("b", budget: 10 * GB, cached: new[] { "s1" }) },
+                new[] { Want(s1, rps: 0.1, secs: 2.0) }));
+            Expect(On(busy, "s1").SequenceEqual(new[] { "b" }), $"expected s1 on idle b, not on a with 5 queued: {Show(busy)}");
+        }
+
+        /// <summary>A skill that needs a backend goes only to a peer with that backend (Lore: byte-identical results).</summary>
+        [TestMethod]
+        public void Planner_RequiredBackend_Respected()
+        {
+            var slice = new HiveSkill("slice", new[] { new HiveModel("dit", 3 * GB), new HiveModel("te", 2 * GB) }, HiveFitMode.Turns, RequiredBackend: "opencl/RX590");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", resident: new[] { Res("dit", 3 * GB), Res("te", 2 * GB) }, backend: "cuda"), Peer("b", backend: "opencl/RX590") }, new[] { Want(slice) }));
+            Expect(On(plan, "slice").SequenceEqual(new[] { "b" }), $"expected slice only on the opencl peer: {Show(plan)}");
+        }
+
+        /// <summary>Turns fit: a set whose SUM exceeds the budget still fits when each model fits alone (Lore: loaded in turns).</summary>
+        [TestMethod]
+        public void Planner_TurnsFit_EachModelAlone()
+        {
+            var slice = new HiveSkill("slice", new[] { new HiveModel("dit", 6 * GB), new HiveModel("te", 5 * GB) }, HiveFitMode.Turns);
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", budget: 8 * GB) }, new[] { Want(slice) }));
+            Expect(On(plan, "slice").SequenceEqual(new[] { "a" }), $"11 GB in turns on an 8 GB peer must fit: {Show(plan)}");
+            var tooBig = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a", budget: 8 * GB) }, new[] { Want(new HiveSkill("x", new[] { new HiveModel("huge", 9 * GB) }, HiveFitMode.Turns)) }));
+            Expect(tooBig.Placement.Count == 0, $"a 9 GB model cannot fit an 8 GB peer: {Show(tooBig)}");
+        }
+
+        /// <summary>Same input, same plan, whatever order the peers and demand arrive in.</summary>
+        [TestMethod]
+        public void Planner_Deterministic_InputOrderIrrelevant()
+        {
+            var skills = new[] { Skill("s1", 3 * GB), Skill("s2", 3 * GB), Skill("s3", 3 * GB) };
+            var peers = new[] { Peer("a", budget: 8 * GB, cached: new[] { "s1" }), Peer("b", budget: 8 * GB), Peer("c", budget: 8 * GB, cached: new[] { "s2", "s3" }), Peer("d", budget: 8 * GB) };
+            var demand = new[] { Want(skills[0], rps: 0.6), Want(skills[1], rps: 0.2), Want(skills[2], rps: 0.2) };
+            var p1 = HivePlanner.Plan(new HiveSnapshot(peers, demand));
+            var p2 = HivePlanner.Plan(new HiveSnapshot(peers.Reverse().ToArray(), demand.Reverse().ToArray()));
+            Expect(Show(p1) == Show(p2), $"plans differ by input order:\n{Show(p1)}\n{Show(p2)}");
+        }
+    }
+}

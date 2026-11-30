@@ -1,0 +1,213 @@
+namespace SpawnDev.Hive.Planning
+{
+    /// <summary>
+    /// The placement planner (PLAN-Hive, M2 design): a pure, deterministic function from what the coordinator knows (online peers,
+    /// their adverts and telemetry, demand, the last placement) to the next placement and the directives that get there. Same input,
+    /// same output, whatever order the peers arrive in. Only the member holding the Swarm lease runs it.
+    /// </summary>
+    public static class HivePlanner
+    {
+        private const double MinIdleShare = 0.05;
+
+        /// <summary>Plans the next placement.</summary>
+        public static HivePlan Plan(HiveSnapshot snapshot, HivePlannerOptions? options = null)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            var o = options ?? new HivePlannerOptions();
+            var work = snapshot.Peers.GroupBy(p => p.PeerId, StringComparer.Ordinal).Select(g => g.First())
+                .OrderBy(p => p.PeerId, StringComparer.Ordinal).Select(p => new PeerWork(p)).ToList();
+            var byId = work.ToDictionary(w => w.Peer.PeerId, StringComparer.Ordinal);
+            var unusable = new HashSet<(string, string)>(snapshot.Unusable ?? Array.Empty<(string, string)>());
+            var current = snapshot.CurrentPlacement ?? new Dictionary<string, IReadOnlyList<string>>();
+            var catalog = new Dictionary<string, HiveSkillDemand>(StringComparer.Ordinal);
+            foreach (var d in snapshot.Demand) catalog.TryAdd(d.Skill.Key, d);
+
+            // Skills with demand, busiest first (rule 2); the skill key breaks ties.
+            var demand = catalog.Values.Where(d => d.RequestsPerSecond > 0)
+                .OrderByDescending(d => d.RequestsPerSecond).ThenBy(d => d.Skill.Key, StringComparer.Ordinal).ToList();
+            var placement = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var want = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var d in demand)
+            {
+                placement[d.Skill.Key] = new List<string>();
+                var eligible = work.Count(w => Eligible(w, d.Skill) && !unusable.Contains((w.Peer.PeerId, d.Skill.Key)));
+                want[d.Skill.Key] = Math.Min(Want(d, o), eligible);
+            }
+            var loads = new List<HiveDirective>();
+
+            // Pass 1, stability (rule 5): a peer already placed for a skill keeps it while the skill's models are still resident
+            // there, unless it is more than MoveFactor slower than the best alternative. Kept models are reserved first, so a later
+            // skill's eviction can never take them.
+            foreach (var d in demand)
+            {
+                var key = d.Skill.Key;
+                if (!current.TryGetValue(key, out var was)) continue;
+                var kept = was.Where(id => byId.TryGetValue(id, out var w) && Eligible(w, d.Skill) && !unusable.Contains((id, key)) && w.HasAll(d.Skill))
+                    .Distinct(StringComparer.Ordinal).Select(id => byId[id])
+                    .OrderBy(w => Ect(w, d, o)).ThenBy(w => w.Peer.PeerId, StringComparer.Ordinal).ToList();
+                foreach (var w in kept)
+                {
+                    if (placement[key].Count >= want[key]) break;
+                    var best = BestCandidate(work, d, o, unusable, exclude: was);
+                    if (best != null && Ect(w, d, o) > o.MoveFactor * Ect(best, d, o)) continue; // much slower: let pass 2 move it
+                    Reserve(w, d, want[key]);
+                    placement[key].Add(w.Peer.PeerId);
+                }
+            }
+
+            // Pass 2, replicas (rules 3 and 4): fill each skill up to its want, best estimated completion time first.
+            foreach (var d in demand)
+            {
+                var key = d.Skill.Key;
+                while (placement[key].Count < want[key])
+                {
+                    var w = BestCandidate(work, d, o, unusable, exclude: placement[key]);
+                    if (w == null) break; // nowhere it fits: placed on fewer peers than wanted
+                    var (missing, mayEvict) = Admit(w, d.Skill);
+                    Reserve(w, d, want[key]);
+                    placement[key].Add(w.Peer.PeerId);
+                    if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict));
+                }
+            }
+
+            // Retiring: (skill, peer) pairs placed or retiring before but not placed now. Idle ones are unloaded now; busy ones stay
+            // retiring (routers stop sending, a later plan unloads). Pinned models are left alone. Dead peers are dropped.
+            var retiring = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var unloads = new List<HiveDirective>();
+            var pairs = new SortedSet<(string Skill, string Peer)>(Comparer<(string, string)>.Create((a, b) =>
+            {
+                var c = string.CompareOrdinal(a.Item2, b.Item2);
+                return c != 0 ? c : string.CompareOrdinal(a.Item1, b.Item1);
+            }));
+            foreach (var src in new[] { current, snapshot.Retiring ?? new Dictionary<string, IReadOnlyList<string>>() })
+                foreach (var (skill, ids) in src)
+                    foreach (var id in ids)
+                        if (byId.ContainsKey(id) && !(placement.TryGetValue(skill, out var now) && now.Contains(id, StringComparer.Ordinal)))
+                            pairs.Add((skill, id));
+            foreach (var (skill, id) in pairs)
+            {
+                var w = byId[id];
+                var keys = catalog.TryGetValue(skill, out var d) ? d.Skill.Models.Select(m => m.Key) : new[] { skill };
+                var models = keys.Distinct(StringComparer.Ordinal).Where(k => w.Resident.ContainsKey(k) && !w.Needed.Contains(k)).ToList();
+                if (models.Count == 0) continue;
+                if (models.Any(k => w.Resident[k].Leases > 0 || w.Resident[k].State == HiveModelState.Loading))
+                {
+                    (retiring.TryGetValue(skill, out var l) ? l : retiring[skill] = new List<string>()).Add(id);
+                    continue;
+                }
+                var free = models.Where(k => !w.Resident[k].Pinned).OrderBy(k => k, StringComparer.Ordinal).ToList();
+                if (free.Count == 0) continue;
+                foreach (var k in free) w.Remove(k);
+                unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, Array.Empty<string>()));
+            }
+
+            return new HivePlan(
+                placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
+                retiring.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
+                unloads.Concat(loads).ToList());
+        }
+
+        // Rule 2: enough peers to keep each at TargetUtilisation, at least one; at least two when hot; at most MaxReplicas.
+        private static int Want(HiveSkillDemand d, HivePlannerOptions o)
+        {
+            var n = (int)Math.Ceiling(d.RequestsPerSecond * d.ExpectedSecondsPerRequest / o.TargetUtilisation);
+            n = Math.Clamp(n, 1, Math.Max(1, o.MaxReplicas));
+            if (d.RequestsPerSecond >= o.HotRequestsPerSecond) n = Math.Max(n, Math.Min(2, o.MaxReplicas));
+            return n;
+        }
+
+        private static bool Eligible(PeerWork w, HiveSkill s) => s.RequiredBackend == null || string.Equals(s.RequiredBackend, w.Peer.Backend, StringComparison.Ordinal);
+
+        private static double SecondsPerRequest(PeerWork w, HiveSkillDemand d)
+        {
+            if (w.Peer.MeasuredSecondsPerRequest?.TryGetValue(d.Skill.Key, out var s) == true && s > 0) return s;
+            return d.ExpectedSecondsPerRequest / Math.Max(0.01, w.Peer.SpeedFactor);
+        }
+
+        // Estimated completion time of one more request (rule 3, Data's finding B): the WHOLE peer's queue, inflated by the share of
+        // the peer this plan has already given to other skills, plus the time to get the skill's models in memory.
+        private static double Ect(PeerWork w, HiveSkillDemand d, HivePlannerOptions o)
+        {
+            var service = SecondsPerRequest(w, d) * (w.Peer.QueueDepth + 1) / Math.Max(MinIdleShare, 1 - w.PlannedUtilisation);
+            double penalty = 0;
+            foreach (var m in d.Skill.Models)
+            {
+                if (w.Resident.ContainsKey(m.Key)) continue;
+                penalty += m.Bytes / 1e9 * (w.Cached.Contains(m.Key) ? o.LoadSecondsPerGB : o.DownloadSecondsPerGB);
+            }
+            return service + penalty;
+        }
+
+        // The best peer for one more replica: eligible, usable, not excluded, and the skill fits (rule 4). Lowest completion time,
+        // then most free budget, then mains power, then the lower peer id.
+        private static PeerWork? BestCandidate(List<PeerWork> work, HiveSkillDemand d, HivePlannerOptions o, HashSet<(string, string)> unusable, IEnumerable<string> exclude)
+        {
+            var ex = new HashSet<string>(exclude, StringComparer.Ordinal);
+            return work.Where(w => !ex.Contains(w.Peer.PeerId) && Eligible(w, d.Skill) && !unusable.Contains((w.Peer.PeerId, d.Skill.Key)) && Fits(w, d.Skill))
+                .OrderBy(w => Ect(w, d, o)).ThenByDescending(w => w.FreeBytes).ThenByDescending(w => w.Peer.PluggedIn).ThenBy(w => w.Peer.PeerId, StringComparer.Ordinal)
+                .FirstOrDefault();
+        }
+
+        private static bool Fits(PeerWork w, HiveSkill s)
+        {
+            if (s.Models.Count == 0) return true;
+            if (s.FitMode == HiveFitMode.Turns) return s.Models.Max(m => m.Bytes) <= w.Peer.BudgetBytes;
+            var missing = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).Sum(m => m.Bytes);
+            return missing <= w.FreeBytes + w.Evictable().Sum(r => r.Bytes);
+        }
+
+        // Takes the skill's missing models onto the peer. For Sum, names the evictions (oldest idle first) only as far as needed.
+        private static (List<string> Missing, List<string> MayEvict) Admit(PeerWork w, HiveSkill s)
+        {
+            var missingModels = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).ToList();
+            var mayEvict = new List<string>();
+            if (s.FitMode == HiveFitMode.Sum)
+            {
+                var need = missingModels.Sum(m => m.Bytes) - w.FreeBytes;
+                foreach (var r in w.Evictable())
+                {
+                    if (need <= 0) break;
+                    mayEvict.Add(r.Key);
+                    need -= r.Bytes;
+                }
+                foreach (var k in mayEvict) w.Remove(k);
+                foreach (var m in missingModels) w.Add(new HiveResidentModel(m.Key, m.Bytes, HiveModelState.Loading));
+            }
+            return (missingModels.Select(m => m.Key).ToList(), mayEvict);
+        }
+
+        private static void Reserve(PeerWork w, HiveSkillDemand d, int replicas)
+        {
+            foreach (var m in d.Skill.Models) w.Needed.Add(m.Key);
+            w.PlannedUtilisation += d.RequestsPerSecond * SecondsPerRequest(w, d) / Math.Max(1, replicas);
+        }
+
+        // The planner's working view of one peer: what is resident, what this plan needs there, and the load it has been given.
+        private sealed class PeerWork
+        {
+            public HivePeerState Peer { get; }
+            public Dictionary<string, HiveResidentModel> Resident { get; } = new(StringComparer.Ordinal);
+            public HashSet<string> Cached { get; }
+            public HashSet<string> Needed { get; } = new(StringComparer.Ordinal);
+            public double PlannedUtilisation { get; set; }
+            public long FreeBytes => Peer.BudgetBytes - Resident.Values.Sum(r => r.Bytes);
+
+            public PeerWork(HivePeerState peer)
+            {
+                Peer = peer;
+                foreach (var r in peer.Resident) Resident.TryAdd(r.Key, r);
+                Cached = new HashSet<string>(peer.Cached, StringComparer.Ordinal);
+            }
+
+            public bool HasAll(HiveSkill s) => s.Models.All(m => Resident.ContainsKey(m.Key));
+            public void Add(HiveResidentModel r) => Resident[r.Key] = r;
+            public void Remove(string key) => Resident.Remove(key);
+
+            // Models the planner may name for eviction: ready, unpinned, no requests in flight, not needed by this plan here;
+            // least recently used first.
+            public IEnumerable<HiveResidentModel> Evictable() => Resident.Values
+                .Where(r => r.State == HiveModelState.Ready && !r.Pinned && r.Leases == 0 && !Needed.Contains(r.Key))
+                .OrderBy(r => r.LastUsedMs).ThenBy(r => r.Key, StringComparer.Ordinal);
+        }
+    }
+}
