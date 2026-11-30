@@ -170,6 +170,13 @@ Data-channel rules (Tuvok, 2026-11-29):
 - **Wasm.** Wasm-backend buffers live in a `SharedArrayBuffer`, and `send()` rejects a view on shared memory. That path takes **one** copy into a non-shared `ArrayBuffer`, on the JS side, never through .NET. It is the only copy on the wire path, and the code that makes it says so in a comment on that line.
 - **WebGPU.** Readback is `mapAsync`, at least one queue round trip. A source buffer is never disposed before the flush (ML CLAUDE.md batching rule). Upload on receipt is `writeBuffer` from the received `Uint8Array`.
 
+**Message-type allocation (Seven, 2026-11-30).** Swarm reserves types below 256 (16-255 are its services: Lease, Relay, RegistrySync). Application ranges, so two consumers on one session never collide:
+- 0x100-0x1FF: SpawnDev.AI (`HiveSwarmWire`: 0x100 Request, 0x101 Frame, 0x102 Cancel, 0x103 Window reserved).
+- 0x200-0x2FF: SpawnGen remote slices (M4; Lore's schema, proposed 0x200 SliceRequest, 0x201 SliceResult, 0x202 Cancel, 0x203 SliceError).
+- 0x300-0x3FF: Swarm benches and demos only (`/bench-hidden` uses 0x300-0x303); never in a product hive.
+
+M4 rides `SwarmSession.Register` / `SendAsync` directly, not `AiWireFrame`: tensors stay binary on `swarm-bulk` (Rule 4). Known gap: in the browser, Swarm hands payloads to .NET as `byte[]`, so a received tensor takes one host copy before the GPU upload; a JS-backed payload would be an RTC/Swarm library change (Seven), taken if the copy shows up.
+
 SpawnGen note: `PromptExecutor` copies with `ToHostAsync` before nodes that are not marked `[DeviceTensors]`. A remote node must be a device-tensor boundary, so that host copy never happens on the way out.
 
 ## Trust
