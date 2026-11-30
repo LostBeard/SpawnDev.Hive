@@ -336,12 +336,16 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - Also over real sessions: a backend mismatch is refused; a cancel stops the peer and frees it for the next slice; a dropped peer connection fails the pending slice with "closed".
       - Wire: types 0x200 SliceRequest / 0x201 SliceResult on swarm-bulk, 0x202 Cancel / 0x203 SliceError on swarm-ctl, all canonical-encoded.
       - The red check also caught a SpawnGen executor bug (fixed, tested): on a warm executor, a node downstream of a provided output was served from the plain run's cache.
-    - **Next: two machines through a tracker.** Byte-identical results need the same backend on both ends, and only NV1080 has the RX 590. So the cross-machine run is a CPU slice, or a GPU slice to a machine with a matching backend. Tracker: a self-hosted SpawnDev.RTC.ServerApp on one of the two machines (see the M4 note under Wire protocol), not a public tracker.
+    - **Two machines through a tracker: PASSED 2026-11-30 (Lore, SpawnGen b5eb4d8, SpawnGen PLANS 5afcb05).**
+      - Setup: the requester on NV1080 keeps the root key and signs a registry enrolling both devices; the enrolment bytes went through a D: share folder. The peer is YODA (a fresh clone). They met through `SwarmConnector` on a self-hosted SpawnDev.RTC.ServerApp 2.5.2 at `ws://<NV1080 LAN IP>:5590` (TJ allowed dotnet.exe on Private networks).
+      - Result: a CPU slice (invert + sharpen, one provided tensor) made the round trip in 850 ms. 0 of 18,432 values differ across the machines, and the spliced picture is identical. YODA: 1 session, 1 slice answered.
+      - GPU byte-identical across machines waits for a second machine with the same backend.
+      - Next (Lore): the executor places slices on peers itself (parallel remote slices), then VAE and text-encoder slices, then progress, previews and cancel across the wire.
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
 
-## M2 design (Seven, 2026-11-30; DRAFT for review by Data, then Lore and Tuvok)
+## M2 design (Seven, 2026-11-30; reviewed by Data the same day, findings A-E folded in; Lore and Tuvok to review)
 
 M2 is the first Hive code. The repo has only this plan. The goal is the M2 gate: three or more peers, one joining and one leaving while requests are in flight; the planner places, evicts and re-places by budget and cache; the test asserts each decision and that no request is lost.
 
@@ -359,10 +363,19 @@ Consumers plug in through one interface:
 ```
 interface IHiveSkillHost                       // a peer's side; SpawnDev.AI implements it over its /ai/hive routes
   Task<HiveHostState> GetStateAsync()          // budget, resident (key, bytes, leases, last used), cached, per-skill telemetry
-  Task<DirectiveResult> LoadAsync(Skill, IProgress<double>, CancellationToken)   // Ready | Failed(reason) | Refused(over budget)
+  Task<DirectiveResult> LoadAsync(Skill, IReadOnlyList<SkillKey> mayEvict, IProgress<double>, CancellationToken)
+                                               // Ready | Failed(reason) | Refused(needs: [keys it would have to drop])
   Task<DirectiveResult> UnloadAsync(Skill) / PinAsync(Skill) / UnpinAsync(Skill) / DrainAsync()
-  event Action<ModelEviction> Evicted          // ML ModelResidency's eviction, reported to the planner
+  event Action<ModelEviction> Evicted          // ML ModelResidency's eviction: a consistency check against mayEvict, not a surprise
 ```
+
+**Data's review (2026-11-30), adopted:**
+- **A. The directive says what may be evicted.** On SpawnDev.AI a Load goes through ML's `ModelResidency`, which evicts LRU, unleased, unpinned entries ITSELF to make room. It may pick a different victim than the planner wanted, and the planner's model of that peer then silently diverges. So the directive is `Load{skill, mayEvict:[keys]}`: the host may drop only those, and otherwise refuses with `Refused(needs:[...])`. Data adds `mayEvict` to SpawnDev.AI's load route.
+- **B. Capacity is per PEER, not per skill.** SpawnDev.AI has ONE decode gate per peer across all its chat models, so two skills on one peer share one serial decode. Estimated completion time uses the peer's TOTAL queue (`QueueDepth + Active`) times the measured seconds of what is queued, never the skill's own queue. Otherwise the planner stacks hot skills on one peer believing they run in parallel. `HiveTestHost` models the same: one gate per peer, leases block eviction, 409 when unassigned.
+- **C. Loading is a state.** A per-assignment `Loading` state goes in the advert (`loading[]`), so a NEW coordinator sees in-progress loads and does not re-place or evict them. SpawnDev.AI adds it, plus `LastUsed` per resident and `Cached` (on-disk models).
+- **D. Demand:** reports, as proposed, plus an IMMEDIATE demand report for an unplaced skill (no 5 s wait). The router counts by RequestId at the first pick, so a failed-over request is not counted twice. `Router.ReportStale(peer, skill)` turns SpawnDev.AI's 409 `model_not_assigned` into a stale-placement signal for the planner.
+- **E. Smaller:** a Placement carries each skill Id exactly as the host reports it (for SpawnDev.AI, `AiHiveAssignment.Id`: model plus adapters). After a new term, the advert wait starts once a quorum has acked AdvertRequest, or ends on a timeout, so a slow peer is not planned as empty and then evicted.
+- **The SpawnDev.AI mapping (Data, verified in code):** GetState = `GET /ai/hive/state`. Load/Pin/Unpin/Unload/Drain = `POST /ai/hive/{directive}` with ModelRef `{model, adapters[{name|path, strength}]}`. "Would it fit" = `GET /ai/hive/canfit` (Bytes, BytesSource, Fits, FitsWithoutDropping, FreeBytes). Device class, battery and plugged-in state come from the host app, not SpawnDev.AI.
 
 The request payload never passes through Hive. The router hands back a `SwarmSession`, and the consumer sends on its own types: SpawnDev.AI 0x100 via `HiveAiClient`, SpawnGen 0x200. So Hive adds no second request protocol, and M1 and M4 keep working unchanged.
 
@@ -396,11 +409,11 @@ Input: members (role, online), adverts, telemetry, demand and the current placem
 3. **Candidates, in order:**
    1. already resident;
    2. cached (no download);
-   3. lowest estimated completion time: queue depth x measured seconds per request, falling back to the advert's device class until telemetry exists;
+   3. lowest estimated completion time: the PEER's total queue (queued + active, all skills) plus this request, times the measured seconds per request, falling back to the advert's device class until telemetry exists (finding B);
    4. most free budget;
    5. plugged in before battery;
    6. the lower device key, as the deterministic tie-break.
-4. **Fit:** place on a candidate only if the expected bytes fit its free budget. If not, the planner may evict there only idle, unpinned skills with no demand, LRU first. It never evicts a skill with requests in flight: those get `Drain`, and the eviction waits for the next plan.
+4. **Fit:** place on a candidate only if the expected bytes fit its free budget. If not, the planner may evict there only idle, unpinned, unleased, not-loading skills with no demand, LRU first, and it names them in the Load's `mayEvict`. It never evicts a skill with requests in flight; that eviction waits for a later plan.
 5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping.
 6. **Refusals:** a Refused or Failed Load marks that (peer, skill) pair unusable for `RetryAfter`, and the next plan picks the next candidate.
 
