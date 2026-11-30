@@ -320,6 +320,19 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 - **M0 - Swarm extraction.** SpawnDev.Swarm on SpawnDev.RTC, with P2P's existing identity, RBAC, election and transfer tests moved over and green. P2P re-pointed at Swarm with its own suite green. First, run P2P's current suite as-is to get a baseline.
 - **M1 - Two-peer chat.** A desktop host and a browser tab, enrolled. The browser's chat request is served by the desktop through `AiApiRouter` over a hive channel, the model having been loaded by a planner directive. Streamed output, cancel, and failover on peer drop are all exercised. The output is byte-identical to the same request made locally on that backend.
 - **M2 - Planner.** Three or more peers; a peer joins and leaves while requests are in flight. The planner places, evicts and re-places by budget and cache. The test asserts the placement decisions and that no request is lost.
+  - **Real-model in-process gate: PASSED 2026-11-30 (Data, SpawnDev.AI 1e0eed4 on Hive 0.2.3, Swarm 0.2.7, RTC 2.5.3; CUDA; hive-m2-test 19/19 in ~14 s).**
+    - Setup: a coordinating client and 3 SpawnDev.AI peers meshed over real RTC, with two skills (smollm2, qwen3:1.7b). All three peers share one DeviceId, with shares sized so each fits one model.
+    - Checked:
+      - Load directives land, and replies match the direct greedy text.
+      - The first SetBudget share is a third of the device.
+      - A peer's own request is served locally.
+      - A model unloaded behind the coordinator's back gets 409, then ReportStale, then is served after re-placement.
+      - A peer killed mid-stream is detected in 9 ms (closed path), and the stream resumes on the re-placed peer with identical text.
+      - 14 of 14 requests complete.
+    - Red checks: failover off fails 4 checks, budget off 3, no ReportStale 2, permanent exclude 5. Data's own gap: the "two different peers" check also passes without SetBudget, because the planner spreads by load too; SetBudget alone is proven by `Planner_SharedDevice_NotOversubscribed_SetBudgetSent`.
+    - On RTC 2.5.3: hive-swarm-unit 58 s → 4.7 s, hive-swarm-test 61 s → 8.4 s; process-kill detection 6.4 s via the heartbeat.
+    - Open (Data): adapter variants stream only through SendAsync in hive mode (base models stream).
+    - **Next: the multi-machine real-model M2** (Seven and Data).
   - **In-process gate: PASSED 2026-11-30 (Seven, SpawnDev.Hive 6652dff; desktop lane, 3 of 3 runs, ~22 s).**
     - Setup: four members over real `SwarmLink` sessions, each with a real `SwarmCoordinator` (L = 2 s), a `HiveNode` and a `HiveTestHost` with SpawnDev.AI's rules. Three 6 GB skills, 12 GB budgets.
     - Asserted, in order: D joins while s1 turns hot and is given s1; B is killed mid-traffic and its skill is placed again; the coordinator A is killed and the next term plans; every request completes, failing over where needed; no host ever exceeds its budget.
