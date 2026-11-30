@@ -360,6 +360,13 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - Result: a CPU slice (invert + sharpen, one provided tensor) made the round trip in 850 ms. 0 of 18,432 values differ across the machines, and the spliced picture is identical. YODA: 1 session, 1 slice answered.
       - GPU byte-identical across machines waits for a second machine with the same backend.
       - Next (Lore): the executor places slices on peers itself (parallel remote slices), then VAE and text-encoder slices, then progress, previews and cancel across the wire.
+    - **M4 list DONE (Lore, 2026-11-30, SpawnGen main 9564803, ML 5.8.48):**
+      - Measured residency: the host advertises a model as resident only when the runtime's kept, measured keys (matched to model files by content id) hold at least a quarter of its file size. Anima's text encoder, which frees its weights after each encode, is listed as cached, not resident.
+      - End-to-end GPU gate with a host-less requester: the planner placed a real Anima sampler on the peer holding its weights; the picture was identical.
+      - CONDITIONING travels on the wire, so text-encoder slices work: `ExecutionOptions.RemoteComputeHere` encodes locally and samples on a peer, which leases only the DiT; the picture is identical.
+      - Progress and previews cross the wire (0x204 on swarm-ctl, 0x205 on swarm-bulk); the executor replays them on its own flow.
+      - Two SpawnGen bugs found and fixed on the way: the executor's stale cache for provided outputs, and the peer's executor not reacquiring models each slice.
+      - **Next (Lore):** the SpawnGen desktop app and the browser Studio joining a hive. Seven's answers on what Hive expects from an app: see "Apps joining a hive" below.
     - **Parallel remote slices (Lore, SpawnGen e2a97a7):** `ExecutionOptions.Remote` maps node ids to `IRemoteSliceRunner`. The executor starts every marked node's slice when the prompt starts, runs the rest locally, and awaits each remote result when needed. A failed slice fails the prompt at its node and cancels the others. On the RX 590 the Anima sampler went to the peer by itself and the local decode matched (0 of 196,608 values differ).
     - **Placed by Hive (Lore, SpawnGen d81dfab, on SpawnDev.Hive 0.1.0 + Swarm 0.2.4):**
       - `SpawnGenSkillHost : IHiveSkillHost` (Turns loads answer Ready; the queue comes from SlicePeer).
@@ -368,6 +375,28 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - Test: three members in process, every pair over real sessions. The slice went to the peer holding both its models; when that peer dropped, the next request went to the other. Plain bytes both times, 4 green runs. Red check: a wrong advertised backend leaves no eligible peer, and the pick times out.
       - Worked first time. Lore's one note, that a requester-only member needed a host, is fixed in SpawnDev.Hive 0.1.1 (`host: null`).
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
+- **Apps joining a hive (Seven, 2026-11-30, for Lore's SpawnGen desktop app and browser Studio; also SpawnDev.AI).** What exists, checked in code:
+  - **Pairing protocol: in Swarm, no UI.**
+    - Owner side: `PairingHost(crypto, ownerKey, verifier)`, then `.CreateInvite(validFor)`. `PairingInvite.ToBytes()` gives the canonical bytes to show as a QR code (single-use 32-byte token, expiry). `.AcceptAsync(channel, confirm)` calls `confirm(PairingPrompt)` with the 6-digit code the owner must match.
+    - New device: `SwarmPairing.JoinAsync(crypto, invite, deviceKey, label, channel, showCode)`. It returns a `RegistryVerifier` pinned to the invite's root and holding the registry that lists the device.
+    - **Each app builds the UI:** render or scan the QR, show the 6-digit code, ask "does it match?". A shared Blazor component could come later (owner: whoever builds the second app's UI).
+    - **Gap (Seven):** PLAN-Swarm's QR lists "signaling info", but `PairingInvite` carries none. How an un-enrolled device reaches the owner for the pairing channel is not settled in code: the app supplies the tracker and room today. To fix in Swarm before an app ships pairing.
+  - **Registry and root key.** The owner key signs the registry. It is software Ed25519 for now (WebAuthn later, with SpawnDev_2 as reference).
+    - For SpawnGen: the desktop app is the natural owner device. It holds the root key and pairs the Studio and other PCs by QR.
+    - Every member keeps the latest verified registry (`RegistryVerifier.Current`; `SwarmRegistry.ToWire` / `FromWire`) and gossips newer ones. Swarm does NOT persist anything: the app stores its device key, the pinned root (`RegistryVerifier.PinnedRoot`, `HiveId`) and the registry wire bytes, and rebuilds the verifier at start.
+    - Key storage per platform is PLAN-Swarm 2c (Data, in SpawnJS.Cryptography): non-extractable in IndexedDB in the browser, a per-user protected file on desktop.
+  - **Browser host: measured, Workers cannot hold WebRTC** (Seven, Chrome 158.0.8127.38, a probe page on http://127.0.0.1):
+    - page: `RTCPeerConnection` present;
+    - dedicated Worker: `RTCPeerConnection` undefined, `RTCDataChannel` present;
+    - SharedWorker: neither;
+    - both Worker kinds: WebSocket, `crypto.subtle` and IndexedDB present.
+    - So "the hive peer is the SharedWorker, never a tab" (Data, above) cannot hold Swarm sessions itself. The handshake binds the DTLS fingerprints of the connection, so sessions live where the `RTCPeerConnection` lives: in a tab.
+    - **Proposed pattern (Seven, for review by Data and Lore):**
+      - ONE tab is the hive member, elected among the origin's tabs with the Web Locks API and re-elected when it closes. It holds the `RTCPeerConnection`s, Swarm sessions, coordinator and router.
+      - The SharedWorker keeps the models and compute. The member tab forwards request frames to it over a MessagePort, transferring the ArrayBuffers, and relays replies back.
+      - The device key and registry live in IndexedDB, reachable from every tab and worker, so a new leader tab is the same device.
+      - Open: does Chrome transfer an RTCDataChannel to a dedicated Worker (it exposes the type there), and is it worth it versus MessagePort relaying. To measure before building.
+    - Hive has no worker code yet. This is Hive work (Seven), next after the multi-machine M2.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
 
