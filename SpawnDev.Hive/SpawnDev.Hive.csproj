@@ -12,12 +12,17 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<IsPackable>false</IsPackable>
+		<PackageReleaseNotes>v0.1.0 - First release (early, M2): HivePlanner (pure, deterministic placement of model sets by estimated completion time over each peer's whole queue, budgets with named evictions, stability, hot-skill redundancy, required backends); the Hive wire 0x400-0x4FF; HiveNode (advertise, carry out directives, route requests, and plan on the Swarm lease holder). Desktop and browser.</PackageReleaseNotes>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.2.3" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.2.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Include="..\README.md" Pack="true" PackagePath="\" />
 	</ItemGroup>
 
 	<ItemGroup>
