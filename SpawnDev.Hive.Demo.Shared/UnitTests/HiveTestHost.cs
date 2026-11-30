@@ -1,0 +1,158 @@
+using SpawnDev.Hive.Planning;
+using SpawnDev.Hive.Wire;
+
+namespace SpawnDev.Hive.Demo.Shared.UnitTests
+{
+    /// <summary>The host refused a request for a skill it does not have loaded (SpawnDev.AI's 409 model_not_assigned).</summary>
+    public sealed class HiveNotServedException(string skillKey) : Exception($"skill '{skillKey}' is not loaded here");
+
+    /// <summary>
+    /// A real but non-ML <see cref="IHiveSkillHost"/> for the M2 gate, modelled on SpawnDev.AI's host as Data described it (PLAN-Hive, M2
+    /// design, findings A-C): ONE serving gate per peer across all its skills; models in use hold leases and are never evicted; a request
+    /// for a skill that is not loaded is refused; a Load with mayEvict OMITTED may drop idle LRU models itself (and reports them), a Load
+    /// with a list may drop only those and otherwise refuses with what it would need. It records the most memory it ever held, so the
+    /// gate can assert no budget was exceeded.
+    /// </summary>
+    public sealed class HiveTestHost : IHiveSkillHost
+    {
+        private sealed class Model { public long Bytes; public HiveModelState State; public int Leases; public long LastUsed; public bool Pinned; }
+
+        private readonly object _gate = new();
+        private readonly Dictionary<string, Model> _resident = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string[]> _skillModels = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, double> _measured = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _serve = new(1, 1); // one decode gate per peer (Data's finding B)
+        private int _queue;
+        private readonly TimeSpan _loadTime;
+
+        /// <summary>Creates the host.</summary>
+        public HiveTestHost(string backend, long budgetBytes, IEnumerable<string> cached, TimeSpan loadTime)
+        {
+            Backend = backend; BudgetBytes = budgetBytes; Cached = cached.ToList(); _loadTime = loadTime;
+        }
+
+        /// <summary>The backend string.</summary>
+        public string Backend { get; }
+        /// <summary>The budget.</summary>
+        public long BudgetBytes { get; }
+        /// <summary>Models on "disk".</summary>
+        public List<string> Cached { get; }
+        /// <summary>The most bytes ever resident at once.</summary>
+        public long MaxUsedBytes { get; private set; }
+        /// <summary>Models this host dropped itself (mayEvict omitted) or as allowed.</summary>
+        public List<string> Evictions { get; } = new();
+        /// <summary>Requests served, by skill.</summary>
+        public Dictionary<string, int> Served { get; } = new(StringComparer.Ordinal);
+        /// <summary>Loads asked for, by skill.</summary>
+        public List<string> Loads { get; } = new();
+
+        /// <inheritdoc/>
+        public event Action? Changed;
+
+        private long Used => _resident.Values.Sum(m => m.Bytes);
+        private void Note() { MaxUsedBytes = Math.Max(MaxUsedBytes, Used); }
+
+        /// <inheritdoc/>
+        public Task<HiveHostState> GetStateAsync()
+        {
+            lock (_gate)
+                return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
+                    _resident.Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
+                    Cached.ToList(), _queue, new Dictionary<string, double>(_measured), 1.0, true, Array.Empty<string>()));
+        }
+
+        /// <inheritdoc/>
+        public async Task<HiveHostResult> LoadAsync(HiveSkill skill, IReadOnlyList<string> models, IReadOnlyList<string>? mayEvict, IProgress<double>? progress, CancellationToken cancellationToken)
+        {
+            List<string> added;
+            lock (_gate)
+            {
+                Loads.Add(skill.Key);
+                _skillModels[skill.Key] = skill.Models.Select(m => m.Key).ToArray();
+                var missing = skill.Models.Where(m => !_resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).ToList();
+                var need = missing.Sum(m => m.Bytes) - (BudgetBytes - Used);
+                if (need > 0)
+                {
+                    var idle = _resident.Where(p => p.Value.State == HiveModelState.Ready && p.Value.Leases == 0 && !p.Value.Pinned)
+                        .OrderBy(p => p.Value.LastUsed).ThenBy(p => p.Key, StringComparer.Ordinal).ToList();
+                    var allowed = mayEvict == null ? idle : idle.Where(p => mayEvict.Contains(p.Key)).ToList();
+                    var drop = new List<string>();
+                    foreach (var p in allowed) { if (need <= 0) break; drop.Add(p.Key); need -= p.Value.Bytes; }
+                    if (need > 0)
+                    {
+                        // Would have to drop more than allowed: name what it would need (the rest of the idle ones), drop nothing.
+                        var needs = idle.Where(p => !drop.Contains(p.Key)).Select(p => p.Key).ToList();
+                        return new HiveHostResult(HiveAckStatus.Refused, "over budget", needs);
+                    }
+                    foreach (var k in drop) { _resident.Remove(k); Evictions.Add(k); }
+                }
+                foreach (var m in missing) _resident[m.Key] = new Model { Bytes = m.Bytes, State = HiveModelState.Loading };
+                added = missing.Select(m => m.Key).ToList();
+                Note();
+            }
+            Changed?.Invoke();
+            progress?.Report(0.5);
+            await Task.Delay(_loadTime, cancellationToken);
+            lock (_gate) foreach (var k in added) if (_resident.TryGetValue(k, out var m)) m.State = HiveModelState.Ready;
+            Changed?.Invoke();
+            return new HiveHostResult(HiveAckStatus.Ready);
+        }
+
+        /// <inheritdoc/>
+        public Task<HiveHostResult> UnloadAsync(string skillKey, IReadOnlyList<string> models)
+        {
+            lock (_gate)
+            {
+                foreach (var k in models)
+                    if (_resident.TryGetValue(k, out var m) && m.Leases == 0 && m.State == HiveModelState.Ready && !m.Pinned) _resident.Remove(k);
+            }
+            Changed?.Invoke();
+            return Task.FromResult(new HiveHostResult(HiveAckStatus.Ready));
+        }
+
+        /// <summary>
+        /// Serves one request. A skill that is not assigned here (never loaded, or a model since dropped) is refused, like SpawnDev.AI's 409
+        /// model_not_assigned; a skill still LOADING is assigned, so the request waits for the load (a placement names a peer as soon as its
+        /// Load is sent). Then it waits its turn at the peer's single gate, holding leases.
+        /// </summary>
+        public async Task ServeAsync(string skillKey, TimeSpan work)
+        {
+            string[] keys;
+            var waitUntil = Environment.TickCount64 + 30_000;
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (!_skillModels.TryGetValue(skillKey, out keys!) || !keys.All(k => _resident.ContainsKey(k))) throw new HiveNotServedException(skillKey);
+                    if (keys.All(k => _resident[k].State == HiveModelState.Ready))
+                    {
+                        foreach (var k in keys) _resident[k].Leases++;
+                        _queue++;
+                        break;
+                    }
+                }
+                if (Environment.TickCount64 > waitUntil) throw new HiveNotServedException(skillKey);
+                await Task.Delay(20);
+            }
+            Changed?.Invoke();
+            try
+            {
+                await _serve.WaitAsync();
+                try { await Task.Delay(work); }
+                finally { _serve.Release(); }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    foreach (var k in keys) if (_resident.TryGetValue(k, out var m)) { m.Leases--; m.LastUsed = Environment.TickCount64; }
+                    _queue--;
+                    Served[skillKey] = Served.GetValueOrDefault(skillKey) + 1;
+                    var secs = work.TotalSeconds;
+                    _measured[skillKey] = _measured.TryGetValue(skillKey, out var old) ? old * 0.7 + secs * 0.3 : secs;
+                }
+                Changed?.Invoke();
+            }
+        }
+    }
+}

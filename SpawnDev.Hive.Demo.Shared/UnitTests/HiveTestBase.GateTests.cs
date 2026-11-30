@@ -1,0 +1,222 @@
+using System.Collections.Concurrent;
+using SpawnDev.Hive.Planning;
+using SpawnDev.Swarm.Canonical;
+using SpawnDev.Swarm.Coordination;
+using SpawnDev.Swarm.Identity;
+using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Transport;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.Hive.Demo.Shared.UnitTests
+{
+    /// <summary>
+    /// The M2 gate in one process (PLAN-Hive, M2 design): real Swarm sessions (SwarmLink: real RTC, DTLS, the handshake), real
+    /// SwarmCoordinators holding the lease, a HiveNode per member planning with HivePlanner, and HiveTestHosts with SpawnDev.AI's rules.
+    /// Requests travel on test-only types 0x4F0/0x4F1, as a consumer's would on its own types.
+    /// </summary>
+    public abstract partial class HiveTestBase
+    {
+        private const ushort TestRequest = 0x4F0, TestReply = 0x4F1;
+        private static readonly TimeSpan GateLease = TimeSpan.FromSeconds(2);
+
+        private sealed class GateMember
+        {
+            public required string Name { get; init; }
+            public required SwarmKey Key { get; init; }
+            public required RegistryVerifier Verifier { get; init; }
+            public required SwarmCoordinator Coordinator { get; init; }
+            public required HiveTestHost Host { get; init; }
+            public required HiveNode Node { get; init; }
+            public List<SwarmLink> Links { get; } = new();
+            public bool Killed;
+        }
+
+        private sealed class Gate
+        {
+            public List<GateMember> Members { get; } = new();
+            public ConcurrentDictionary<Guid, TaskCompletionSource<(bool Ok, string By)>> Pending { get; } = new();
+            public ConcurrentBag<string> Log { get; } = new();
+            public GateMember this[string n] => Members.Single(m => m.Name == n);
+        }
+
+        private async Task<GateMember> NewGateMemberAsync(string name, SwarmKey key, RegistryVerifier verifier, HiveTestHost host)
+        {
+            var coordinator = new SwarmCoordinator(Crypto, key, verifier, GateLease);
+            var node = new HiveNode(coordinator, key.PublicKey, host, new HiveNodeOptions
+            {
+                AdvertInterval = TimeSpan.FromSeconds(1), DemandInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromSeconds(1),
+                AdvertWait = TimeSpan.FromSeconds(1), RetryAfter = TimeSpan.FromSeconds(5), DirectiveResendAfter = TimeSpan.FromSeconds(3),
+                PickTimeout = TimeSpan.FromSeconds(25), DemandWindow = TimeSpan.FromSeconds(30),
+            });
+            await Task.CompletedTask;
+            return new GateMember { Name = name, Key = key, Verifier = verifier, Coordinator = coordinator, Host = host, Node = node };
+        }
+
+        // Wires one end of a link: the coordinator, the Hive node, and the test request/reply types; then starts the session.
+        private static void WireEnd(Gate g, GateMember m, SwarmSession s)
+        {
+            m.Coordinator.Attach(s);
+            m.Node.Attach(s);
+            s.Register(TestRequest, SwarmRole.Worker, msg =>
+            {
+                var r = new CanonicalReader(msg.Payload); var id = new Guid(r.Bytes()); var skill = r.String(); var ms = (int)r.U32(); r.End();
+                _ = Task.Run(async () =>
+                {
+                    bool ok;
+                    try { await m.Host.ServeAsync(skill, TimeSpan.FromMilliseconds(ms)); ok = true; } catch (HiveNotServedException) { ok = false; }
+                    try { await s.SendAsync(TestReply, new CanonicalWriter().Bytes(id.ToByteArray()).Bool(ok).String(m.Name).ToArray()); } catch (InvalidOperationException) { }
+                });
+                return Task.CompletedTask;
+            });
+            s.Register(TestReply, SwarmRole.Worker, msg =>
+            {
+                var r = new CanonicalReader(msg.Payload); var id = new Guid(r.Bytes()); var ok = r.Bool(); var by = r.String(); r.End();
+                if (g.Pending.TryGetValue(id, out var tcs)) tcs.TrySetResult((ok, by));
+                return Task.CompletedTask;
+            });
+        }
+
+        private async Task LinkAsync(Gate g, GateMember x, GateMember y)
+        {
+            var link = await SwarmLink.ConnectAsync(Crypto, x.Key, x.Verifier, y.Key, y.Verifier);
+            x.Links.Add(link); y.Links.Add(link);
+            WireEnd(g, x, link.A); WireEnd(g, y, link.B);
+            link.A.Start(); link.B.Start();
+        }
+
+        private static void Kill(GateMember m)
+        {
+            m.Killed = true;
+            m.Node.Dispose();
+            m.Coordinator.Dispose();
+            foreach (var l in m.Links) l.Dispose(); // every connection drops, as when the process dies
+        }
+
+        // One client request with failover: pick, send, and on a refusal (stale placement) or a dropped peer, exclude it and pick again.
+        private static async Task<string> RequestAsync(Gate g, GateMember client, HiveSkill skill, int workMs)
+        {
+            var id = Guid.NewGuid();
+            var exclude = new List<string>();
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                using var route = await client.Node.PickAsync(skill, workMs / 1000.0, id, exclude);
+                if (route.Session == null)
+                {
+                    try { await client.Host.ServeAsync(skill.Key, TimeSpan.FromMilliseconds(workMs)); return client.Name; }
+                    catch (HiveNotServedException) { client.Node.ReportStale(route.PeerId, skill.Key); continue; } // stale only until a newer placement
+                }
+                var tcs = new TaskCompletionSource<(bool Ok, string By)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                g.Pending[id] = tcs;
+                try { await route.Session.SendAsync(TestRequest, new CanonicalWriter().Bytes(id.ToByteArray()).String(skill.Key).U32((uint)workMs).ToArray()); }
+                catch (InvalidOperationException) { exclude.Add(route.PeerId); continue; }
+                var done = await Task.WhenAny(tcs.Task, route.Session.Closed, Task.Delay(15000));
+                g.Pending.TryRemove(id, out _);
+                if (done == tcs.Task)
+                {
+                    var (ok, by) = tcs.Task.Result;
+                    if (ok) return by;
+                    // Not served: the placement is stale there. The router skips that peer only until a newer placement arrives
+                    // (the peer may be loading it again), so it is not excluded for good.
+                    client.Node.ReportStale(route.PeerId, skill.Key);
+                    g.Log.Add($"{client.Name} {skill.Key} attempt {attempt} via {route.PeerId[..8]}: not served");
+                    continue;
+                }
+                g.Log.Add($"{client.Name} {skill.Key} attempt {attempt} via {route.PeerId[..8]}: {(done == route.Session.Closed ? "peer dropped" : "timeout")}");
+                exclude.Add(route.PeerId);
+            }
+            throw new Exception($"request for {skill.Key} from {client.Name} failed after 8 attempts");
+        }
+
+        private static async Task<List<string>> BurstAsync(Gate g, IEnumerable<(GateMember Client, HiveSkill Skill)> requests, int workMs, int spacingMs)
+        {
+            var tasks = new List<Task<string>>();
+            foreach (var (c, s) in requests)
+            {
+                tasks.Add(RequestAsync(g, c, s, workMs));
+                if (spacingMs > 0) await Task.Delay(spacingMs);
+            }
+            return (await Task.WhenAll(tasks)).ToList();
+        }
+
+        private static string Ids(Gate g, IEnumerable<string> ids) => string.Join(",", ids.Select(id => g.Members.FirstOrDefault(m => m.Node.SelfId == id)?.Name ?? id[..8]));
+
+        /// <summary>
+        /// M2 gate (in process). Peers A, B, C serve three 6 GB skills on 12 GB budgets (at most two skills each). Then D joins while
+        /// skill s1 turns hot: the planner must give s1 a second peer, and with D idle that is D. Then B is killed mid-traffic: its
+        /// skill must be placed again and B must leave the placement. Then the coordinator A is killed: a new term plans and requests
+        /// keep completing. Every request completes (failing over where needed), no host ever exceeds its budget.
+        /// </summary>
+        [TestMethod(Timeout = 240_000)]
+        public async Task M2_Hive_JoinHotKillAndCoordinatorLoss_NoRequestLost()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var names = new[] { "A", "B", "C", "D" };
+            var keys = new List<SwarmKey>();
+            foreach (var _ in names) keys.Add(await SwarmKey.GenerateAsync(Crypto));
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                names.Select((n, i) => new SwarmMember(keys[i].PublicKey, SwarmRole.Coordinator, (ushort)(40 - i * 10), n, 1)).ToArray(),
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            var skills = new[] { "s1", "s2", "s3" }.Select(k => new HiveSkill(k, new[] { new HiveModel(k, 6 * GBx) })).ToArray();
+            var g = new Gate();
+            for (int i = 0; i < names.Length; i++)
+            {
+                var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey);
+                Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry");
+                g.Members.Add(await NewGateMemberAsync(names[i], keys[i], v, new HiveTestHost("test", 12 * GBx, new[] { "s1", "s2", "s3" }, TimeSpan.FromMilliseconds(300))));
+            }
+            var (A, B, C, D) = (g["A"], g["B"], g["C"], g["D"]);
+            string Placement() { var p = g.Members.Where(m => !m.Killed).Select(m => m.Node.Placement).Where(p => p != null).OrderByDescending(p => p!.Term).ThenByDescending(p => p!.PlanSeq).FirstOrDefault(); return p == null ? "none" : $"term {p.Term} seq {p.PlanSeq}: " + string.Join("; ", p.Placement.OrderBy(e => e.Key).Select(e => $"{e.Key}={Ids(g, e.Value)}")); }
+            try
+            {
+                // Phase 1: A, B, C meshed; light demand on all three skills.
+                await LinkAsync(g, A, B); await LinkAsync(g, A, C); await LinkAsync(g, B, C);
+                foreach (var m in new[] { A, B, C }) { m.Coordinator.Start(); m.Node.Start(); }
+                var p1 = await BurstAsync(g, Enumerable.Range(0, 12).Select(i => (new[] { A, B, C }[i % 3], skills[i % 3])), 100, 150);
+                Expect(p1.Count == 12, "phase 1 lost requests");
+                g.Log.Add("after phase 1: " + Placement());
+
+                // Phase 2: D joins; s1 turns hot (20 requests in a few seconds).
+                await LinkAsync(g, D, A); await LinkAsync(g, D, B); await LinkAsync(g, D, C);
+                D.Coordinator.Start(); D.Node.Start();
+                var p2 = await BurstAsync(g, Enumerable.Range(0, 24).Select(i => (new[] { A, B, C, D }[i % 4], i % 6 == 5 ? skills[1 + (i / 6) % 2] : skills[0])), 100, 120);
+                Expect(p2.Count == 24, "phase 2 lost requests");
+                await Task.Delay(2500); // let the hot plan land and D load
+                var p2b = await BurstAsync(g, Enumerable.Range(0, 12).Select(i => (new[] { A, B, C, D }[i % 4], skills[0])), 100, 80);
+                g.Log.Add("after phase 2: " + Placement());
+                Expect(D.Host.Loads.Contains("s1"), $"D was never given the hot skill s1 (D loads: {string.Join(",", D.Host.Loads)}); placement {Placement()}; log: {string.Join(" | ", g.Log)}");
+                Expect(p2b.Contains("D"), $"D served none of the hot burst (served by {string.Join(",", p2b)}); placement {Placement()}");
+
+                // Phase 3: kill B in the middle of traffic on every skill.
+                var p3task = BurstAsync(g, Enumerable.Range(0, 18).Select(i => (new[] { A, C, D }[i % 3], skills[i % 3])), 150, 150);
+                await Task.Delay(900);
+                Kill(B);
+                var p3 = await p3task;
+                Expect(p3.Count == 18, "phase 3 lost requests");
+                await Task.Delay(2500);
+                var after = Placement();
+                Expect(!after.Contains("B,") && !after.Contains("=B") && !after.Contains(",B;") && !after.EndsWith(",B"), $"B is still placed after it died: {after}");
+                foreach (var s in skills) Expect(after.Contains(s.Key + "="), $"{s.Key} is not placed after B died: {after}");
+
+                // Phase 4: kill the coordinator (A ranks first).
+                var termBefore = A.Coordinator.Term;
+                Expect(A.Coordinator.IsCoordinator, $"expected A (rank 1) to coordinate; coordinators: {string.Join(",", g.Members.Where(m => !m.Killed && m.Coordinator.IsCoordinator).Select(m => m.Name))}");
+                Kill(A);
+                var p4 = await BurstAsync(g, Enumerable.Range(0, 12).Select(i => (new[] { C, D }[i % 2], skills[i % 3])), 100, 200);
+                Expect(p4.Count == 12, "phase 4 lost requests");
+                var newCoord = g.Members.Where(m => !m.Killed && m.Coordinator.IsCoordinator).ToList();
+                Expect(newCoord.Count == 1 && newCoord[0].Coordinator.Term > termBefore, $"expected one new coordinator at a higher term than {termBefore}: {string.Join(",", newCoord.Select(m => $"{m.Name}@{m.Coordinator.Term}"))}");
+                foreach (var m in g.Members) Expect(m.Host.MaxUsedBytes <= m.Host.BudgetBytes, $"{m.Name} held {m.Host.MaxUsedBytes} bytes, over its {m.Host.BudgetBytes} budget");
+            }
+            catch (Exception ex)
+            {
+                throw new Exception(ex.Message + " || STATE: " + string.Join(" ", g.Members.Select(m => $"{m.Name}{(m.Killed ? "(killed)" : "")}={m.Node.DebugState()} loads={string.Join(",", m.Host.Loads)}")) + " || LOG: " + string.Join(" | ", g.Log));
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+    }
+}

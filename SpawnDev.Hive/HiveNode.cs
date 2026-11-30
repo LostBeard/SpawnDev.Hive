@@ -1,0 +1,535 @@
+using SpawnDev.Hive.Planning;
+using SpawnDev.Hive.Wire;
+using SpawnDev.Swarm.Coordination;
+using SpawnDev.Swarm.Registry;
+using SpawnDev.Swarm.Transport;
+
+namespace SpawnDev.Hive
+{
+    /// <summary>Timing and tuning for a <see cref="HiveNode"/>.</summary>
+    public sealed class HiveNodeOptions
+    {
+        /// <summary>How often a peer re-sends its advert to the coordinator (also sent at once on a change).</summary>
+        public TimeSpan AdvertInterval { get; init; } = TimeSpan.FromSeconds(5);
+        /// <summary>How often a router sends its demand report (an unplaced skill's report goes at once).</summary>
+        public TimeSpan DemandInterval { get; init; } = TimeSpan.FromSeconds(5);
+        /// <summary>The window demand rates are measured over.</summary>
+        public TimeSpan DemandWindow { get; init; } = TimeSpan.FromSeconds(30);
+        /// <summary>How often the coordinator re-plans without a trigger.</summary>
+        public TimeSpan PlanInterval { get; init; } = TimeSpan.FromSeconds(5);
+        /// <summary>After taking a term, the longest the coordinator waits for a quorum of adverts before planning (Data's finding E).</summary>
+        public TimeSpan AdvertWait { get; init; } = TimeSpan.FromSeconds(2);
+        /// <summary>How long a refused or failed (peer, skill) pair is not used.</summary>
+        public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(30);
+        /// <summary>An unanswered directive is re-sent after this.</summary>
+        public TimeSpan DirectiveResendAfter { get; init; } = TimeSpan.FromSeconds(10);
+        /// <summary>How long <see cref="HiveNode.PickAsync"/> waits for a placement that includes the skill.</summary>
+        public TimeSpan PickTimeout { get; init; } = TimeSpan.FromSeconds(30);
+        /// <summary>The node's loop period.</summary>
+        public TimeSpan Tick { get; init; } = TimeSpan.FromMilliseconds(100);
+        /// <summary>Planner tuning.</summary>
+        public HivePlannerOptions Planner { get; init; } = new();
+    }
+
+    /// <summary>A routed request's peer. Dispose it when the request is done, so the router's per-peer count drops.</summary>
+    public sealed class HiveRoute : IDisposable
+    {
+        private Action? _done;
+        internal HiveRoute(string peerId, SwarmSession? session, Action done) { PeerId = peerId; Session = session; _done = done; }
+        /// <summary>The chosen peer's id.</summary>
+        public string PeerId { get; }
+        /// <summary>The session to send the request on, or null when the chosen peer is this one (serve it locally).</summary>
+        public SwarmSession? Session { get; }
+        /// <summary>Marks the request done.</summary>
+        public void Dispose() => Interlocked.Exchange(ref _done, null)?.Invoke();
+    }
+
+    /// <summary>
+    /// One hive member (PLAN-Hive, M2 design): its peer agent (advertises, carries out directives through its <see cref="IHiveSkillHost"/>),
+    /// its router (<see cref="PickAsync"/>) and, while it holds the Swarm lease, the coordinator that plans with <see cref="HivePlanner"/>.
+    /// Attach every session before starting it, as with <see cref="SwarmCoordinator"/>. Requests never pass through here: the route names a
+    /// session and the consumer sends on its own message types.
+    /// </summary>
+    public sealed class HiveNode : IDisposable
+    {
+        private readonly SwarmCoordinator _coordinator;
+        private readonly IHiveSkillHost _host;
+        private readonly HiveNodeOptions _o;
+        private readonly object _gate = new();
+        private readonly Dictionary<string, SwarmSession> _sessions = new(StringComparer.Ordinal);
+        private readonly CancellationTokenSource _stop = new();
+        private Task? _loop;
+        private static long Now => Environment.TickCount64;
+
+        /// <summary>Creates the node for this device.</summary>
+        public HiveNode(SwarmCoordinator coordinator, byte[] selfDevicePublicKey, IHiveSkillHost host, HiveNodeOptions? options = null)
+        {
+            _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
+            _host = host ?? throw new ArgumentNullException(nameof(host));
+            _o = options ?? new HiveNodeOptions();
+            SelfId = Id(selfDevicePublicKey ?? throw new ArgumentNullException(nameof(selfDevicePublicKey)));
+            _host.Changed += () => Volatile.Write(ref _advertDirty, true);
+            _coordinator.OnChanged += _ => Volatile.Write(ref _advertDirty, true);
+        }
+
+        /// <summary>This member's peer id (its device key, lowercase hex).</summary>
+        public string SelfId { get; }
+
+        /// <summary>The newest placement this member has received.</summary>
+        public HivePlacementMessage? Placement { get { lock (_gate) return _placement; } }
+
+        /// <summary>Raised on the coordinator after each plan.</summary>
+        public event Action<HivePlan>? Planned;
+
+        /// <summary>Raised when this member receives a directive it accepted (before carrying it out).</summary>
+        public event Action<HiveDirectiveMessage>? DirectiveReceived;
+
+        /// <summary>Raised when a placement newer than the last one arrives.</summary>
+        public event Action<HivePlacementMessage>? PlacementChanged;
+
+        private static string Id(byte[] key) => Convert.ToHexString(key).ToLowerInvariant();
+        private string? CoordinatorId { get { var c = _coordinator.Coordinator; return c == null ? null : Id(c); } }
+
+        /// <summary>Registers the Hive message types on a session. Call before <see cref="SwarmSession.Start"/>.</summary>
+        public void Attach(SwarmSession session)
+        {
+            var peer = Id(session.PeerDevicePublicKey);
+            session.Register(HiveWireTypes.Advert, SwarmRole.Worker, m => Handle(() => OnAdvert(peer, HiveWire.DecodeAdvert(m.Payload))));
+            session.Register(HiveWireTypes.Demand, SwarmRole.Worker, m => Handle(() => OnDemand(peer, HiveWire.DecodeDemand(m.Payload))));
+            session.Register(HiveWireTypes.DirectiveAck, SwarmRole.Worker, m => Handle(() => OnAck(peer, HiveWire.DecodeAck(m.Payload))));
+            session.Register(HiveWireTypes.Directive, SwarmRole.Coordinator, m => Handle(() => OnDirective(peer, HiveWire.DecodeDirective(m.Payload))));
+            session.Register(HiveWireTypes.Placement, SwarmRole.Coordinator, m => Handle(() => OnPlacement(peer, HiveWire.DecodePlacement(m.Payload))));
+            session.Register(HiveWireTypes.AdvertRequest, SwarmRole.Coordinator, m => Handle(() => OnAdvertRequest(peer, HiveWire.DecodeAdvertRequest(m.Payload))));
+            lock (_gate) _sessions[peer] = session;
+            _ = session.Closed.ContinueWith(_ =>
+            {
+                lock (_gate) { if (_sessions.TryGetValue(peer, out var s) && ReferenceEquals(s, session)) _sessions.Remove(peer); _planDirty = true; }
+            }, TaskScheduler.Default);
+            Volatile.Write(ref _advertDirty, true);
+        }
+
+        // A malformed message throws CanonicalFormatException out of the handler, which closes that session (Swarm's rule for a bad frame).
+        private static Task Handle(Action a) { a(); return Task.CompletedTask; }
+
+        /// <summary>Starts the node's loop.</summary>
+        public void Start()
+        {
+            if (_loop != null) return;
+            _loop = Task.Run(LoopAsync);
+        }
+
+        private async Task LoopAsync()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                try { await Task.Delay(_o.Tick, _stop.Token); } catch (OperationCanceledException) { return; }
+                try { await TickAsync(); } catch (Exception) when (!_stop.IsCancellationRequested) { /* retried next tick */ }
+            }
+        }
+
+        private async Task TickAsync()
+        {
+            var now = Now;
+            var coord = CoordinatorId;
+            // Peer agent: advert to the coordinator, on a change or on the interval.
+            if (coord != null && (Volatile.Read(ref _advertDirty) || now >= _nextAdvert || coord != _advertedTo))
+            {
+                Volatile.Write(ref _advertDirty, false);
+                _nextAdvert = now + (long)_o.AdvertInterval.TotalMilliseconds;
+                _advertedTo = coord;
+                await SendAdvertAsync(coord, 0);
+            }
+            // Router: demand report on the interval.
+            if (coord != null && now >= _nextDemand)
+            {
+                _nextDemand = now + (long)_o.DemandInterval.TotalMilliseconds;
+                var report = DemandReport(urgent: false);
+                if (report.Skills.Count > 0) await SendToAsync(coord, HiveWireTypes.Demand, HiveWire.Encode(report));
+            }
+            // Coordinator.
+            if (_coordinator.IsCoordinator) await CoordinatorTickAsync(now);
+        }
+
+        // ---------------------------------------------------------------- sending
+
+        private async Task SendToAsync(string peer, ushort type, byte[] payload)
+        {
+            if (peer == SelfId) { DispatchLocal(type, payload); return; }
+            SwarmSession? s;
+            lock (_gate) _sessions.TryGetValue(peer, out s);
+            if (s == null || s.Closed.IsCompleted) return;
+            try { await s.SendAsync(type, payload); } catch (InvalidOperationException) { } // closed meanwhile (ObjectDisposedException included)
+        }
+
+        private void DispatchLocal(ushort type, byte[] payload)
+        {
+            switch (type)
+            {
+                case HiveWireTypes.Advert: OnAdvert(SelfId, HiveWire.DecodeAdvert(payload)); break;
+                case HiveWireTypes.Demand: OnDemand(SelfId, HiveWire.DecodeDemand(payload)); break;
+                case HiveWireTypes.DirectiveAck: OnAck(SelfId, HiveWire.DecodeAck(payload)); break;
+                case HiveWireTypes.Directive: OnDirective(SelfId, HiveWire.DecodeDirective(payload)); break;
+                case HiveWireTypes.Placement: OnPlacement(SelfId, HiveWire.DecodePlacement(payload)); break;
+                case HiveWireTypes.AdvertRequest: OnAdvertRequest(SelfId, HiveWire.DecodeAdvertRequest(payload)); break;
+            }
+        }
+
+        private List<string> OnlinePeers()
+        {
+            lock (_gate) return _sessions.Where(p => !p.Value.Closed.IsCompleted).Select(p => p.Key).Append(SelfId).Distinct(StringComparer.Ordinal).OrderBy(p => p, StringComparer.Ordinal).ToList();
+        }
+
+        // ---------------------------------------------------------------- peer agent
+
+        private bool _advertDirty = true;
+        private long _nextAdvert;
+        private string? _advertedTo;
+        private ulong _highestDirectiveTerm;
+        private readonly Dictionary<string, HiveDirectiveAck?> _directivesSeen = new(StringComparer.Ordinal);
+        private HivePlacementMessage? _placement;
+        private TaskCompletionSource _placementSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private async Task SendAdvertAsync(string to, ulong term)
+        {
+            var st = await _host.GetStateAsync();
+            var advert = new HiveAdvert(term, st.Backend, st.BudgetBytes, st.Resident, st.Cached, st.QueueDepth, st.MeasuredSecondsPerRequest, st.SpeedFactor, st.PluggedIn, st.FailedSkills);
+            await SendToAsync(to, HiveWireTypes.Advert, HiveWire.Encode(advert));
+        }
+
+        private void OnAdvertRequest(string from, ulong term)
+        {
+            if (from != CoordinatorId) return; // only the lease holder asks
+            _ = SendAdvertAsync(from, term);
+        }
+
+        private void OnDirective(string from, HiveDirectiveMessage m)
+        {
+            if (from != CoordinatorId) return; // strict: only the current lease holder directs; a directive racing the lease is re-sent later
+            var key = Convert.ToHexString(m.DirectiveId);
+            HiveDirectiveAck? done;
+            lock (_gate)
+            {
+                if (m.Term < _highestDirectiveTerm) return;
+                _highestDirectiveTerm = m.Term;
+                if (_directivesSeen.TryGetValue(key, out done))
+                {
+                    // A re-send: answer with the final ack if there is one; otherwise it is still running.
+                    if (done != null) _ = SendToAsync(from, HiveWireTypes.DirectiveAck, HiveWire.Encode(done));
+                    return;
+                }
+                _directivesSeen[key] = null;
+                if (_directivesSeen.Count > 4096) _directivesSeen.Remove(_directivesSeen.Keys.First());
+            }
+            DirectiveReceived?.Invoke(m);
+            _ = Task.Run(async () =>
+            {
+                HiveHostResult r;
+                try
+                {
+                    if (m.Kind == HiveDirectiveKind.Load)
+                    {
+                        if (m.Skill == null) r = new HiveHostResult(HiveAckStatus.Failed, "a Load without its skill definition");
+                        else
+                        {
+                            long lastSent = 0;
+                            var progress = new Progress<double>(p =>
+                            {
+                                if (Now - Interlocked.Read(ref lastSent) < 500) return;
+                                Interlocked.Exchange(ref lastSent, Now);
+                                _ = SendToAsync(from, HiveWireTypes.DirectiveAck, HiveWire.Encode(new HiveDirectiveAck(m.DirectiveId, HiveAckStatus.Progress, Math.Clamp(p, 0, 1), "", Array.Empty<string>())));
+                            });
+                            r = await _host.LoadAsync(m.Skill, m.Models, m.MayEvict, progress, _stop.Token);
+                        }
+                    }
+                    else r = await _host.UnloadAsync(m.SkillKey, m.Models);
+                }
+                catch (Exception ex) { r = new HiveHostResult(HiveAckStatus.Failed, ex.Message); }
+                var ack = new HiveDirectiveAck(m.DirectiveId, r.Status is HiveAckStatus.Progress ? HiveAckStatus.Failed : r.Status, 1, r.Reason, r.Needs ?? Array.Empty<string>());
+                lock (_gate) _directivesSeen[key] = ack;
+                Volatile.Write(ref _advertDirty, true);
+                await SendToAsync(from, HiveWireTypes.DirectiveAck, HiveWire.Encode(ack));
+            });
+        }
+
+        private void OnPlacement(string from, HivePlacementMessage p)
+        {
+            if (from != CoordinatorId) return;
+            TaskCompletionSource signal;
+            lock (_gate)
+            {
+                if (_placement != null && (p.Term < _placement.Term || (p.Term == _placement.Term && p.PlanSeq <= _placement.PlanSeq))) return;
+                _placement = p;
+                foreach (var k in _stale.Keys.ToList()) _stale.Remove(k); // a newer placement supersedes local staleness marks
+                signal = _placementSignal;
+                _placementSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            signal.TrySetResult();
+            PlacementChanged?.Invoke(p);
+        }
+
+        // ---------------------------------------------------------------- router
+
+        private long _nextDemand;
+        private readonly Dictionary<string, (HiveSkill Skill, double Seconds, Queue<long> Picks)> _demand = new(StringComparer.Ordinal);
+        private readonly HashSet<Guid> _countedRequests = new();
+        private readonly Queue<Guid> _countedOrder = new();
+        private readonly Dictionary<string, int> _outstanding = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string Peer, string Skill), long> _stale = new();
+
+        /// <summary>
+        /// Chooses the peer for one request of <paramref name="skill"/>: among the placement's peers for it (minus <paramref name="exclude"/>,
+        /// minus peers marked stale, and only peers with an open session or this one), the one with the fewest requests this router has
+        /// outstanding there. The request counts once toward demand, by <paramref name="requestId"/>, however often it fails over (Data's
+        /// finding D). With no placement yet, it sends an urgent demand report and waits up to <see cref="HiveNodeOptions.PickTimeout"/>.
+        /// </summary>
+        public async Task<HiveRoute> PickAsync(HiveSkill skill, double expectedSecondsPerRequest, Guid requestId, IReadOnlyCollection<string>? exclude = null, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(skill);
+            lock (_gate)
+            {
+                if (_countedRequests.Add(requestId))
+                {
+                    _countedOrder.Enqueue(requestId);
+                    if (_countedOrder.Count > 65536) _countedRequests.Remove(_countedOrder.Dequeue());
+                    if (!_demand.TryGetValue(skill.Key, out var d)) _demand[skill.Key] = d = (skill, expectedSecondsPerRequest, new Queue<long>());
+                    d.Picks.Enqueue(Now);
+                    _demand[skill.Key] = (skill, expectedSecondsPerRequest, d.Picks);
+                }
+            }
+            var deadline = Now + (long)_o.PickTimeout.TotalMilliseconds;
+            var urgentSent = false;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Task waitFor;
+                lock (_gate)
+                {
+                    var choice = Choose(skill.Key, exclude);
+                    if (choice != null)
+                    {
+                        _outstanding[choice] = _outstanding.GetValueOrDefault(choice) + 1;
+                        var session = choice == SelfId ? null : _sessions[choice];
+                        var chosen = choice;
+                        return new HiveRoute(choice, session, () => { lock (_gate) _outstanding[chosen] = Math.Max(0, _outstanding.GetValueOrDefault(chosen) - 1); });
+                    }
+                    waitFor = _placementSignal.Task;
+                }
+                if (!urgentSent && CoordinatorId is string coord)
+                {
+                    urgentSent = true;
+                    await SendToAsync(coord, HiveWireTypes.Demand, HiveWire.Encode(DemandReport(urgent: true)));
+                }
+                var left = deadline - Now;
+                if (left <= 0) throw new TimeoutException($"Hive: no peer is placed for skill '{skill.Key}' within {_o.PickTimeout.TotalSeconds:0} s.");
+                // Wake on a new placement, or re-check soon (the coordinator may not be known yet, or sessions may open).
+                await Task.WhenAny(waitFor, Task.Delay((int)Math.Min(left, 250), cancellationToken));
+                if (CoordinatorId == null) urgentSent = false; // no coordinator yet: send the urgent report once one is known
+            }
+        }
+
+        /// <summary>
+        /// The peer answered that it does not serve <paramref name="skillKey"/> (SpawnDev.AI's 409 model_not_assigned): the placement is
+        /// stale there. This router stops choosing that peer for the skill until a newer placement arrives, and tells the coordinator.
+        /// </summary>
+        public void ReportStale(string peerId, string skillKey)
+        {
+            lock (_gate) _stale[(peerId, skillKey)] = Now;
+            Volatile.Write(ref _planDirtyRemote, true);
+            if (CoordinatorId is string coord) _ = SendToAsync(coord, HiveWireTypes.Demand, HiveWire.Encode(DemandReport(urgent: true)));
+        }
+
+        private bool _planDirtyRemote;
+
+        // Called under _gate.
+        private string? Choose(string skillKey, IReadOnlyCollection<string>? exclude)
+        {
+            if (_placement == null || !_placement.Placement.TryGetValue(skillKey, out var peers)) return null;
+            string? best = null; var bestCount = int.MaxValue;
+            foreach (var p in peers)
+            {
+                if (exclude?.Contains(p) == true || _stale.ContainsKey((p, skillKey))) continue;
+                if (p != SelfId && (!_sessions.TryGetValue(p, out var s) || s.Closed.IsCompleted)) continue;
+                var n = _outstanding.GetValueOrDefault(p);
+                if (n < bestCount) { best = p; bestCount = n; }
+            }
+            return best;
+        }
+
+        private HiveDemandReport DemandReport(bool urgent)
+        {
+            var cutoff = Now - (long)_o.DemandWindow.TotalMilliseconds;
+            var window = Math.Max(1, _o.DemandWindow.TotalSeconds);
+            var list = new List<HiveSkillDemand>();
+            lock (_gate)
+            {
+                foreach (var (key, d) in _demand.OrderBy(p => p.Key, StringComparer.Ordinal))
+                {
+                    while (d.Picks.Count > 0 && d.Picks.Peek() < cutoff) d.Picks.Dequeue();
+                    // A skill picked at all in the window has demand: at least one request per window.
+                    if (d.Picks.Count > 0) list.Add(new HiveSkillDemand(d.Skill, d.Picks.Count / window, d.Seconds));
+                }
+            }
+            return new HiveDemandReport(list, urgent);
+        }
+
+        // ---------------------------------------------------------------- coordinator
+
+        private ulong _term;
+        private ulong _planSeq;
+        private bool _termReady;
+        private long _termStarted;
+        private long _nextPlan;
+        private bool _planDirty;
+        private readonly Dictionary<string, HiveAdvert> _adverts = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (HiveDemandReport Report, long At)> _reports = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string Peer, string Skill), long> _unusable = new();
+        private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt)> _pending = new();
+        private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
+        private IReadOnlyDictionary<string, IReadOnlyList<string>> _retiring = new Dictionary<string, IReadOnlyList<string>>();
+
+        /// <summary>The coordinator's last plan (null on a member that has not planned in its current term).</summary>
+        public HivePlan? LastPlan { get; private set; }
+
+        private void OnAdvert(string from, HiveAdvert a)
+        {
+            lock (_gate)
+            {
+                if (!_coordinator.IsCoordinator) return;
+                _adverts[from] = a;
+                _planDirty = true;
+            }
+        }
+
+        private void OnDemand(string from, HiveDemandReport d)
+        {
+            lock (_gate)
+            {
+                if (!_coordinator.IsCoordinator) return;
+                _reports[from] = (d, Now);
+                if (d.Urgent) _planDirty = true;
+            }
+        }
+
+        private void OnAck(string from, HiveDirectiveAck a)
+        {
+            lock (_gate)
+            {
+                if (!_coordinator.IsCoordinator || a.Status == HiveAckStatus.Progress) return;
+                foreach (var (k, v) in _pending.ToList())
+                {
+                    if (k.Peer != from || !v.Id.AsSpan().SequenceEqual(a.DirectiveId)) continue;
+                    _pending.Remove(k);
+                    if (a.Status is HiveAckStatus.Failed or HiveAckStatus.Refused) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
+                    _planDirty = true;
+                }
+            }
+        }
+
+        private async Task CoordinatorTickAsync(long now)
+        {
+            var term = _coordinator.Term;
+            List<string> online = OnlinePeers();
+            if (term != _term)
+            {
+                // A new term: plan from fresh adverts only (the predecessor's view is not trusted), keeping the last broadcast placement
+                // for stability, and ask every member for an advert now.
+                lock (_gate)
+                {
+                    _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
+                    _adverts.Clear(); _pending.Clear();
+                    _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
+                    _retiring = new Dictionary<string, IReadOnlyList<string>>();
+                    LastPlan = null;
+                }
+                var req = HiveWire.EncodeAdvertRequest(term);
+                foreach (var p in online) await SendToAsync(p, HiveWireTypes.AdvertRequest, req);
+                return;
+            }
+            bool plan;
+            lock (_gate)
+            {
+                if (!_termReady)
+                {
+                    // Data's finding E: plan once a quorum has answered this term's request, or on the timeout, so a slow peer is not
+                    // planned as empty and then evicted.
+                    var answered = _adverts.Count(a => a.Value.Term == term && online.Contains(a.Key));
+                    if (answered < online.Count / 2 + 1 && now - _termStarted < (long)_o.AdvertWait.TotalMilliseconds) return;
+                    _termReady = true;
+                    _planDirty = true;
+                }
+                if (Volatile.Read(ref _planDirtyRemote)) { _planDirty = true; Volatile.Write(ref _planDirtyRemote, false); }
+                plan = _planDirty || now >= _nextPlan;
+            }
+            if (plan) await PlanAsync(now, term, online);
+        }
+
+        private async Task PlanAsync(long now, ulong term, List<string> online)
+        {
+            HivePlan result;
+            List<(string Peer, HiveDirectiveMessage Msg)> sends = new();
+            HivePlacementMessage placement;
+            lock (_gate)
+            {
+                _planDirty = false;
+                _nextPlan = now + (long)_o.PlanInterval.TotalMilliseconds;
+                foreach (var k in _unusable.Where(u => u.Value <= now).Select(u => u.Key).ToList()) _unusable.Remove(k);
+                foreach (var k in _pending.Where(p => now - p.Value.SentAt > (long)_o.DirectiveResendAfter.TotalMilliseconds).Select(p => p.Key).ToList()) _pending.Remove(k);
+                var cutoff = now - (long)_o.DemandWindow.TotalMilliseconds;
+                foreach (var k in _reports.Where(r => r.Value.At < cutoff || !online.Contains(r.Key)).Select(r => r.Key).ToList()) _reports.Remove(k);
+
+                var peers = new List<HivePeerState>();
+                foreach (var id in online)
+                {
+                    if (!_adverts.TryGetValue(id, out var a)) continue; // no advert yet: not planned on
+                    peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, a.Resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn));
+                    foreach (var f in a.FailedSkills) _unusable[(id, f)] = Math.Max(_unusable.GetValueOrDefault((id, f)), now + (long)_o.RetryAfter.TotalMilliseconds);
+                }
+                // Demand: every router's report summed per skill.
+                var demand = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
+                    .Select(g => new HiveSkillDemand(g.First().Skill, g.Sum(d => d.RequestsPerSecond), g.Max(d => d.ExpectedSecondsPerRequest))).ToList();
+                var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList());
+                result = HivePlanner.Plan(snapshot, _o.Planner);
+                _planSeq++;
+                var skills = demand.ToDictionary(d => d.Skill.Key, d => d.Skill, StringComparer.Ordinal);
+                foreach (var d in result.Directives)
+                {
+                    var key = (d.PeerId, d.SkillKey, d.Kind);
+                    if (_pending.ContainsKey(key)) continue; // already sent and not answered: wait
+                    var id = Guid.NewGuid().ToByteArray();
+                    _pending[key] = (id, now);
+                    sends.Add((d.PeerId, new HiveDirectiveMessage(term, _planSeq, id, d.Kind, d.SkillKey, d.Models,
+                        d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null, d.MayEvict)));
+                }
+                _currentPlacement = result.Placement;
+                _retiring = result.Retiring;
+                LastPlan = result;
+                placement = new HivePlacementMessage(term, _planSeq, result.Placement);
+            }
+            foreach (var (peer, msg) in sends) await SendToAsync(peer, HiveWireTypes.Directive, HiveWire.Encode(msg));
+            var bytes = HiveWire.Encode(placement);
+            foreach (var p in online) await SendToAsync(p, HiveWireTypes.Placement, bytes);
+            Planned?.Invoke(result);
+        }
+
+        /// <summary>Diagnostics for tests: what this node believes.</summary>
+        internal string DebugState()
+        {
+            lock (_gate)
+            {
+                string Short(string id) => id.Length > 8 ? id[..8] : id;
+                return $"[{Short(SelfId)} coordinator={_coordinator.IsCoordinator} leaseTerm={_coordinator.Term} lease={(CoordinatorId is string c ? Short(c) : "none")} " +
+                    $"hiveTerm={_term} ready={_termReady} sessions={string.Join(",", _sessions.Where(p => !p.Value.Closed.IsCompleted).Select(p => Short(p.Key)))} " +
+                    $"adverts={string.Join(",", _adverts.Select(a => $"{Short(a.Key)}@t{a.Value.Term}"))} reports={string.Join(",", _reports.Select(r => $"{Short(r.Key)}:{r.Value.Report.Skills.Count}"))} " +
+                    $"demandLocal={string.Join(",", _demand.Select(d => $"{d.Key}:{d.Value.Picks.Count}"))} pending={_pending.Count} unusable={_unusable.Count} " +
+                    $"lastPlan={(LastPlan == null ? "none" : string.Join(";", LastPlan.Placement.Select(e => $"{e.Key}={string.Join(",", e.Value.Select(Short))}")) + $" dirs={LastPlan.Directives.Count}")} " +
+                    $"placement={(_placement == null ? "none" : $"t{_placement.Term}/{_placement.PlanSeq} " + string.Join(";", _placement.Placement.Select(e => $"{e.Key}={string.Join(",", e.Value.Select(Short))}")))}]";
+            }
+        }
+
+        /// <summary>Stops the node's loop.</summary>
+        public void Dispose()
+        {
+            _stop.Cancel();
+        }
+    }
+}
