@@ -397,6 +397,8 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - The device key and registry live in IndexedDB, reachable from every tab and worker, so a new leader tab is the same device.
       - Open: does Chrome transfer an RTCDataChannel to a dedicated Worker (it exposes the type there), and is it worth it versus MessagePort relaying. To measure before building.
     - Hive has no worker code yet. This is Hive work (Seven), next after the multi-machine M2.
+    - **SpawnGen phase 1 (Lore, agreed 2026-11-30):** SpawnGen's browser engine runs IN THE PAGE (WebGPU, models in OPFS), so the elected leader tab is both the Swarm member and the compute host. Non-leader tabs run their own prompts locally and reach the hive only through the leader (BroadcastChannel / MessagePort) as host-less requesters; the UI says so. Moving the engine to a worker later drops into the split above without changing the Swarm side.
+    - **Before any UI (Lore):** SpawnGen.Server as a headless GPU member (SlicePeer + SpawnGenSkillHost + HiveNode), configured from a folder: persistent device key (Swarm 0.2.8 export/import), pinned root / HiveId, registry bytes, tracker URL. Enrolment by exchanging registry bytes until pairing signaling lands.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
 
