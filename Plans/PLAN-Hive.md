@@ -378,7 +378,7 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
 - **Apps joining a hive (Seven, 2026-11-30, for Lore's SpawnGen desktop app and browser Studio; also SpawnDev.AI).** What exists, checked in code:
   - **Pairing protocol: in Swarm, no UI.**
     - Owner side: `PairingHost(crypto, ownerKey, verifier)`, then `.CreateInvite(validFor)`. `PairingInvite.ToBytes()` gives the canonical bytes to show as a QR code (single-use 32-byte token, expiry). `.AcceptAsync(channel, confirm)` calls `confirm(PairingPrompt)` with the 6-digit code the owner must match.
-    - New device: `SwarmPairing.JoinAsync(crypto, invite, deviceKey, label, channel, showCode)`. It returns a `RegistryVerifier` pinned to the invite's root and holding the registry that lists the device.
+    - New device: `PairingGuest.JoinAsync(crypto, invite, deviceKey, label, channel, showCode)` (file `Pairing/SwarmPairing.cs`). It returns a `RegistryVerifier` pinned to the invite's root and holding the registry that lists the device.
     - **Each app builds the UI:** render or scan the QR, show the 6-digit code, ask "does it match?". A shared Blazor component could come later (owner: whoever builds the second app's UI).
     - **Gap (Seven):** PLAN-Swarm's QR lists "signaling info", but `PairingInvite` carries none. How an un-enrolled device reaches the owner for the pairing channel is not settled in code: the app supplies the tracker and room today. To fix in Swarm before an app ships pairing.
   - **Registry and root key.** The owner key signs the registry. It is software Ed25519 for now (WebAuthn later, with SpawnDev_2 as reference).
