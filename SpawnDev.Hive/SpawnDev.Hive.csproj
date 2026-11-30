@@ -16,6 +16,11 @@
 	</PropertyGroup>
 
 	<ItemGroup>
+		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
+		<PackageReference Include="SpawnDev.Swarm" Version="0.2.3" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<InternalsVisibleTo Include="SpawnDev.Hive.Demo.Shared" />
 	</ItemGroup>
 

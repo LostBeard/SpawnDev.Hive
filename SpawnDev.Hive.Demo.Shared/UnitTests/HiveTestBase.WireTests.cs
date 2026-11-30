@@ -1,0 +1,93 @@
+using SpawnDev.Hive.Planning;
+using SpawnDev.Hive.Wire;
+using SpawnDev.Swarm.Canonical;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.Hive.Demo.Shared.UnitTests
+{
+    /// <summary>The Hive core wire (0x400-0x4FF): every message round-trips exactly, and malformed input is refused, never half-read.</summary>
+    public abstract partial class HiveTestBase
+    {
+        private static readonly byte[] Id16 = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+
+        private static HiveSkill WireSkill() => new("anima-sampler", new[] { new HiveModel("sha256:dit", 3_500_000_000), new HiveModel("sha256:qwen3", 1_200_000_000) }, HiveFitMode.Turns, "opencl/RX590");
+
+        private static void Throws<T>(Action a, string what) where T : Exception
+        {
+            try { a(); }
+            catch (T) { return; }
+            catch (Exception ex) { throw new Exception($"{what}: expected {typeof(T).Name}, got {ex.GetType().Name}: {ex.Message}"); }
+            throw new Exception($"{what}: expected {typeof(T).Name}, nothing was thrown");
+        }
+
+        /// <summary>An advert, a demand report, a directive (with and without mayEvict), an ack, a placement and an advert request all round-trip exactly.</summary>
+        [TestMethod]
+        public void Wire_EveryMessage_RoundTrips()
+        {
+            var advert = new HiveAdvert(7, "cuda/RTX2060", 12_000_000_000,
+                new[] { new HiveResidentModel("chat", 4_000_000_000, HiveModelState.Ready, Pinned: true, Leases: 2, LastUsedMs: 123456), new HiveResidentModel("embed", 500_000_000, HiveModelState.Loading) },
+                new[] { "chat", "embed", "tts" }, 3, new Dictionary<string, double> { ["chat"] = 1.25, ["embed"] = 0.0625 }, 1.5, false, new[] { "broken" });
+            var a2 = HiveWire.DecodeAdvert(HiveWire.Encode(advert));
+            Expect(a2.Term == 7 && a2.Backend == "cuda/RTX2060" && a2.BudgetBytes == 12_000_000_000 && a2.QueueDepth == 3 && a2.SpeedFactor == 1.5 && !a2.PluggedIn, "advert scalars");
+            Expect(a2.Resident.SequenceEqual(advert.Resident), "advert resident");
+            Expect(a2.Cached.SequenceEqual(advert.Cached) && a2.FailedSkills.SequenceEqual(new[] { "broken" }), "advert cached / failed");
+            Expect(a2.MeasuredSecondsPerRequest.Count == 2 && a2.MeasuredSecondsPerRequest["chat"] == 1.25 && a2.MeasuredSecondsPerRequest["embed"] == 0.0625, "advert telemetry");
+
+            var demand = new HiveDemandReport(new[] { new HiveSkillDemand(WireSkill(), 0.75, 23.6), new HiveSkillDemand(new HiveSkill("chat", new[] { new HiveModel("chat", 4) }), 2, 1) }, Urgent: true);
+            var d2 = HiveWire.DecodeDemand(HiveWire.Encode(demand));
+            Expect(d2.Urgent && d2.Skills.Count == 2, "demand header");
+            var s = d2.Skills[0].Skill;
+            Expect(s.Key == "anima-sampler" && s.FitMode == HiveFitMode.Turns && s.RequiredBackend == "opencl/RX590" && s.Models.SequenceEqual(WireSkill().Models), "demand skill");
+            Expect(d2.Skills[0].RequestsPerSecond == 0.75 && d2.Skills[0].ExpectedSecondsPerRequest == 23.6 && d2.Skills[1].Skill.RequiredBackend == null, "demand numbers");
+
+            foreach (var mayEvict in new IReadOnlyList<string>?[] { null, new[] { "old" } })
+            {
+                var dir = new HiveDirectiveMessage(3, 9, Id16, HiveDirectiveKind.Load, "anima-sampler", new[] { "sha256:dit" }, WireSkill(), mayEvict);
+                var m2 = HiveWire.DecodeDirective(HiveWire.Encode(dir));
+                Expect(m2.Term == 3 && m2.PlanSeq == 9 && m2.DirectiveId.SequenceEqual(Id16) && m2.Kind == HiveDirectiveKind.Load && m2.SkillKey == "anima-sampler", "directive header");
+                Expect(m2.Models.SequenceEqual(new[] { "sha256:dit" }) && m2.Skill!.Models.SequenceEqual(WireSkill().Models), "directive models");
+                Expect(mayEvict == null ? m2.MayEvict == null : m2.MayEvict != null && m2.MayEvict.SequenceEqual(mayEvict), $"mayEvict {(mayEvict == null ? "omitted" : "listed")} did not round-trip");
+            }
+
+            var ack = HiveWire.DecodeAck(HiveWire.Encode(new HiveDirectiveAck(Id16, HiveAckStatus.Refused, 0.5, "over budget", new[] { "x", "y" })));
+            Expect(ack.DirectiveId.SequenceEqual(Id16) && ack.Status == HiveAckStatus.Refused && ack.Progress == 0.5 && ack.Reason == "over budget" && ack.Needs.SequenceEqual(new[] { "x", "y" }), "ack");
+
+            var placement = HiveWire.DecodePlacement(HiveWire.Encode(new HivePlacementMessage(4, 2, new Dictionary<string, IReadOnlyList<string>> { ["b"] = new[] { "p2", "p1" }, ["a"] = new[] { "p3" } })));
+            Expect(placement.Term == 4 && placement.PlanSeq == 2 && placement.Placement["b"].SequenceEqual(new[] { "p2", "p1" }) && placement.Placement["a"].SequenceEqual(new[] { "p3" }), "placement (peer order kept)");
+
+            Expect(HiveWire.DecodeAdvertRequest(HiveWire.EncodeAdvertRequest(11)) == 11, "advert request");
+        }
+
+        /// <summary>
+        /// Malformed messages are refused with CanonicalFormatException: truncated, with trailing bytes, one message type decoded as
+        /// another (domain tags), an enum out of range, a directive id that is not 16 bytes, and a skill listed twice in a placement.
+        /// </summary>
+        [TestMethod]
+        public void Wire_Malformed_Refused()
+        {
+            var dir = HiveWire.Encode(new HiveDirectiveMessage(1, 1, Id16, HiveDirectiveKind.Unload, "chat", new[] { "chat" }, null, null));
+            Throws<CanonicalFormatException>(() => HiveWire.DecodeDirective(dir.AsMemory(0, dir.Length - 1)), "truncated");
+            Throws<CanonicalFormatException>(() => HiveWire.DecodeDirective(dir.Concat(new byte[] { 0 }).ToArray()), "trailing byte");
+            Throws<CanonicalFormatException>(() => HiveWire.DecodeAck(dir), "a directive decoded as an ack");
+
+            var bad = (byte[])dir.Clone();
+            var idEnd = FindSubsequence(bad, Id16) + 16;
+            bad[idEnd] = 9; // the kind byte follows the 16-byte id; 9 is not a HiveDirectiveKind
+            Throws<CanonicalFormatException>(() => HiveWire.DecodeDirective(bad), "directive kind out of range");
+
+            var shortId = new CanonicalWriter().Tag("spawndev.hive/directive-ack/v1").Bytes(new byte[8]).U8(1).I64(0).String("").List(Array.Empty<string>(), (w, s) => w.String(s)).ToArray();
+            Throws<CanonicalFormatException>(() => HiveWire.DecodeAck(shortId), "an 8-byte directive id");
+
+            var dup = new CanonicalWriter().Tag("spawndev.hive/placement/v1").U64(1).U64(1)
+                .List(new[] { "chat", "chat" }, (w, k) => w.String(k).List(new[] { "p" }, (w2, p) => w2.String(p))).ToArray();
+            Throws<CanonicalFormatException>(() => HiveWire.DecodePlacement(dup), "a skill twice in a placement");
+        }
+
+        private static int FindSubsequence(byte[] hay, byte[] needle)
+        {
+            for (int i = 0; i + needle.Length <= hay.Length; i++)
+                if (hay.AsSpan(i, needle.Length).SequenceEqual(needle)) return i;
+            throw new Exception("subsequence not found");
+        }
+    }
+}
