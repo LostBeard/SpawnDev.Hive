@@ -173,6 +173,7 @@ Data-channel rules (Tuvok, 2026-11-29):
 **Message-type allocation (Seven, 2026-11-30).** Swarm reserves types below 256 (16-255 are its services: Lease, Relay, RegistrySync). Application ranges, so two consumers on one session never collide:
 - 0x100-0x1FF: SpawnDev.AI (`HiveSwarmWire`: 0x100 Request, 0x101 Frame, 0x102 Cancel, 0x103 Window reserved).
 - 0x200-0x2FF: SpawnGen remote slices (M4; Lore's schema, proposed 0x200 SliceRequest, 0x201 SliceResult, 0x202 Cancel, 0x203 SliceError).
+- 0x400-0x4FF: Hive core (adverts, telemetry, demand, directives, placement; see the M2 design).
 - 0x300-0x3FF: Swarm benches and demos only (`/bench-hidden` uses 0x300-0x303); never in a product hive.
 
 **Two-machine tracker (Seven, 2026-11-30):** self-host `SpawnDev.RTC.ServerApp` on one hive machine; do not use a public tracker. A public tracker is an outside dependency in a gate, and it sees every SDP: LAN addresses and DTLS fingerprints. Swarm's handshake stops it impersonating a peer, but not from collecting those. Start it with `dotnet run -c Release --no-launch-profile` (or set `ASPNETCORE_URLS=http://0.0.0.0:5590`): a plain `dotnet run` takes launchSettings' `http://localhost:5590` and is unreachable from the other machine. Allow inbound TCP 5590 on that machine's firewall. Desktop peers use `ws://<host-LAN-IP>:5590/announce`. Browser peers on an https page need `wss://` (TLS via `ASPNETCORE_URLS` with a certificate, or a reverse proxy). Peers on one LAN connect over host candidates with no STUN; across networks, ServerApp's built-in STUN/TURN (`RTC:StunTurn`) is there.
@@ -339,6 +340,91 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
+
+## M2 design (Seven, 2026-11-30; DRAFT for review by Data, then Lore and Tuvok)
+
+M2 is the first Hive code. The repo has only this plan. The goal is the M2 gate: three or more peers, one joining and one leaving while requests are in flight; the planner places, evicts and re-places by budget and cache; the test asserts each decision and that no request is lost.
+
+### Package: `SpawnDev.Hive` (net10.0, references SpawnDev.Swarm only)
+No ML and no AI reference (Layering). It holds:
+- the skill and advert types;
+- the wire;
+- the planner, a pure function;
+- the coordinator host, which runs the planner on the lease holder;
+- the peer agent, which advertises and carries out directives;
+- the router, which picks a peer.
+
+Consumers plug in through one interface:
+
+```
+interface IHiveSkillHost                       // a peer's side; SpawnDev.AI implements it over its /ai/hive routes
+  Task<HiveHostState> GetStateAsync()          // budget, resident (key, bytes, leases, last used), cached, per-skill telemetry
+  Task<DirectiveResult> LoadAsync(Skill, IProgress<double>, CancellationToken)   // Ready | Failed(reason) | Refused(over budget)
+  Task<DirectiveResult> UnloadAsync(Skill) / PinAsync(Skill) / UnpinAsync(Skill) / DrainAsync()
+  event Action<ModelEviction> Evicted          // ML ModelResidency's eviction, reported to the planner
+```
+
+The request payload never passes through Hive. The router hands back a `SwarmSession`, and the consumer sends on its own types: SpawnDev.AI 0x100 via `HiveAiClient`, SpawnGen 0x200. So Hive adds no second request protocol, and M1 and M4 keep working unchanged.
+
+### Wire: types 0x400-0x4FF (Hive core; added to the allocation above)
+Canonical encoding throughout. Every message carries the plan's `(Term, PlanSeq)`, so a message from an old coordinator is dropped: Term comes from the Swarm lease.
+
+| Type | Message | Direction | Channel |
+|---|---|---|---|
+| 0x400 | `Advert` {budget, resident[], cached[], device, battery/thermal/plugged} | peer to coordinator: on connect, on change, and on request | ctl |
+| 0x401 | `Telemetry` {per-skill EWMA prefill/decode rate, TTFT, queue depth, completed} | peer to coordinator: every 5 s while it has resident skills | ctl |
+| 0x402 | `Demand` {per-skill requests started / queued over the last window} | each peer's router to coordinator: every 5 s | ctl |
+| 0x403 | `Directive` {DirectiveId, Term, PlanSeq, Kind (Load/Unload/Pin/Unpin/Drain), Skill} | coordinator to peer | ctl |
+| 0x404 | `DirectiveAck` {DirectiveId, Progress, then Ready / Failed(reason) / Refused} | peer to coordinator | ctl |
+| 0x405 | `Placement` {Term, PlanSeq, skill -> peers[]} | coordinator to all: after each plan | ctl |
+| 0x406 | `AdvertRequest` {Term} | a new coordinator to all: on taking a term | ctl |
+
+Directives are idempotent by DirectiveId: a re-sent Load for a resident skill acks Ready. A peer ignores a directive whose Term is below the highest it has seen.
+
+### Who plans
+Only the member holding the Swarm lease (`SwarmCoordinator.IsCoordinator`) runs the planner. On each new term it:
+1. sends `AdvertRequest`;
+2. waits one advert round, or 2 s;
+3. plans from fresh data only, never from a predecessor's state (PLAN-Hive's placement section).
+
+Every other member advertises, reports demand, obeys directives and keeps the last `Placement` for its router. A browser coordinator is supported, because the lease now renews on heartbeats (Swarm 0.2.3). The planner still prefers desktop and plugged-in peers as coordinators, through registry Priority.
+
+### The planner: `HivePlan Plan(HiveSnapshot)` (pure, deterministic)
+Input: members (role, online), adverts, telemetry, demand and the current placement. Output: the new placement and the directive list. Same input, same output, so it is unit-testable without peers. Rules, in order:
+1. **Drop the dead.** A member that left, or whose session closed, loses all its placements. Its skills with demand become unplaced.
+2. **Replicas per skill:** `want = clamp(ceil(demandRate x estSecondsPerRequest / targetUtilisation), 1, MaxReplicas)` for a skill with demand. A skill above `HotThreshold` gets at least 2, for redundancy. A skill with no demand for `IdleWindow` gets 0.
+3. **Candidates, in order:**
+   1. already resident;
+   2. cached (no download);
+   3. lowest estimated completion time: queue depth x measured seconds per request, falling back to the advert's device class until telemetry exists;
+   4. most free budget;
+   5. plugged in before battery;
+   6. the lower device key, as the deterministic tie-break.
+4. **Fit:** place on a candidate only if the expected bytes fit its free budget. If not, the planner may evict there only idle, unpinned skills with no demand, LRU first. It never evicts a skill with requests in flight: those get `Drain`, and the eviction waits for the next plan.
+5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping.
+6. **Refusals:** a Refused or Failed Load marks that (peer, skill) pair unusable for `RetryAfter`, and the next plan picks the next candidate.
+
+### Router: `HiveRouter.PickAsync(Skill, CancellationToken)`
+- **Choice:** among the placement's peers for the skill, the one with the lowest estimated completion time (queue depth x seconds per request), from local counts plus the last telemetry. It returns that peer's session.
+- **Bookkeeping:** it counts the request in this peer's Demand report.
+- **No placement:** it sends the request to the coordinator as demand, then waits for a `Placement` that includes the skill, up to a timeout. M1's single-peer path still works without any planner.
+- **Failover stays where M1 put it:** the consumer's client fails a request over when a session closes (Data's hive-failover-test). Hive supplies the next peer through `PickAsync(skill, exclude: failedPeer)`.
+
+### Tests (all over real Swarm sessions, red-checked, in this repo)
+- **Planner unit tests** (pure, fast): a placement for each rule above, including no eviction with work in flight and the stability rule. Each one is red-checked by disabling its rule.
+- **`HiveTestHost : IHiveSkillHost`:** a real but non-ML host. Load takes the bytes from the skill's declared size against a budget, plus a configurable load time. A request is a timed echo, so no GPU is needed.
+- **The M2 gate (in process):** 4 peers meshed with `SwarmLink` and a real `SwarmCoordinator`. Clients run a stream of requests across 3 skills whose sizes force evictions.
+  - Peer D joins mid-stream: the planner uses it, and the test asserts the directives.
+  - Peer B is killed mid-request: its requests fail over, and its skills are re-placed.
+  - The coordinator itself is killed: the next term re-plans from fresh adverts.
+  - Asserts: every request completes exactly once, each directive matches the planner's expected output, and no budget is exceeded.
+- **Then the real-model M2:** the same gate with SpawnDev.AI's host (Data's `/ai/hive` routes behind `IHiveSkillHost`) and real chat models on two or three machines.
+
+### Open for review
+1. **Demand:** should demand go to the coordinator in the router's reports (above), or should the coordinator see requests directly? Reports keep request traffic peer to peer.
+2. **(Data)** Does `IHiveSkillHost` map cleanly onto `/ai/hive` (Load/Pin/Unpin/Unload/Drain/State and the 409 for an unassigned model)? Which telemetry fields does `/ai/hive/state` already give?
+3. **(Lore)** SpawnGen's placement hints: a slice's loader ModelRefs as the skill set for its routing. Is "one request needs several skills on one peer" a case for M2, or later?
+4. **(Tuvok)** ML's `GenerationStats` and the "would this fit" query: M2 can start on SpawnDev.AI's own EWMA and expected bytes from manifests. Are those good enough for the first gate?
 
 ## Library changes the hive needs (Rule 2: fixed in the library, never faked in Hive)
 
