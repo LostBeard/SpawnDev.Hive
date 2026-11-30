@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4 (2026-11-30)
+
+On SpawnDev.Swarm 0.2.7 (SpawnDev.RTC 2.5.3, SpawnDev.SIPSorcery 10.0.14). No API or wire change; interoperates with 0.2.x.
+
+- Desktop hive sessions no longer stall ~30 ms per packet: the fork's DTLS receive polled with a 25 ms sleep. Adverts, directives,
+  requests and failover detection all answer faster (SpawnDev.AI's hive suites ran 7-12x faster on it).
+
 ## 0.2.3 (2026-11-30)
 
 - **`IHiveSkillHost.CanServeLocally(skill)`** (default false; Lore). The router only chose among the placement's peers, so when the
