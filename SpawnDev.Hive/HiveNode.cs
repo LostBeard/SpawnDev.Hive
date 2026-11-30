@@ -23,8 +23,10 @@ namespace SpawnDev.Hive
         public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(30);
         /// <summary>An unanswered directive is re-sent after this.</summary>
         public TimeSpan DirectiveResendAfter { get; init; } = TimeSpan.FromSeconds(10);
-        /// <summary>How long <see cref="HiveNode.PickAsync"/> waits for a placement that includes the skill.</summary>
+        /// <summary>How long <c>HiveNode.PickAsync</c> waits for a placement that includes the skill.</summary>
         public TimeSpan PickTimeout { get; init; } = TimeSpan.FromSeconds(30);
+        /// <summary>The link speed the router assumes for a peer before <see cref="HiveNode.ReportTransfer"/> has measured it.</summary>
+        public double DefaultBytesPerSecond { get; init; } = 10_000_000;
         /// <summary>The node's loop period.</summary>
         public TimeSpan Tick { get; init; } = TimeSpan.FromMilliseconds(100);
         /// <summary>Planner tuning.</summary>
@@ -46,7 +48,7 @@ namespace SpawnDev.Hive
 
     /// <summary>
     /// One hive member (PLAN-Hive, M2 design): its peer agent (advertises, carries out directives through its <see cref="IHiveSkillHost"/>),
-    /// its router (<see cref="PickAsync"/>) and, while it holds the Swarm lease, the coordinator that plans with <see cref="HivePlanner"/>.
+    /// its router (<c>PickAsync</c>) and, while it holds the Swarm lease, the coordinator that plans with <see cref="HivePlanner"/>.
     /// Attach every session before starting it, as with <see cref="SwarmCoordinator"/>. Requests never pass through here: the route names a
     /// session and the consumer sends on its own message types.
     /// </summary>
@@ -319,7 +321,16 @@ namespace SpawnDev.Hive
         /// outstanding there. The request counts once toward demand, by <paramref name="requestId"/>, however often it fails over (Data's
         /// finding D). With no placement yet, it sends an urgent demand report and waits up to <see cref="HiveNodeOptions.PickTimeout"/>.
         /// </summary>
-        public async Task<HiveRoute> PickAsync(HiveSkill skill, double expectedSecondsPerRequest, Guid requestId, IReadOnlyCollection<string>? exclude = null, CancellationToken cancellationToken = default)
+        public Task<HiveRoute> PickAsync(HiveSkill skill, double expectedSecondsPerRequest, Guid requestId, IReadOnlyCollection<string>? exclude = null, CancellationToken cancellationToken = default)
+            => PickAsync(skill, expectedSecondsPerRequest, requestId, 0, exclude, cancellationToken);
+
+        /// <summary>
+        /// As <see cref="PickAsync(HiveSkill, double, Guid, IReadOnlyCollection{string}?, CancellationToken)"/>, also weighing the request's
+        /// <paramref name="transferBytes"/> (its data in and out) against this node's measured link speed to each placed peer, with this device
+        /// costing no transfer (Lore's offload rule 3: remote completion plus transfer must beat local). Report measured transfers with
+        /// <see cref="ReportTransfer"/>; until then a peer is assumed at <see cref="HiveNodeOptions.DefaultBytesPerSecond"/>.
+        /// </summary>
+        public async Task<HiveRoute> PickAsync(HiveSkill skill, double expectedSecondsPerRequest, Guid requestId, long transferBytes, IReadOnlyCollection<string>? exclude = null, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(skill);
             lock (_gate)
@@ -341,7 +352,7 @@ namespace SpawnDev.Hive
                 Task waitFor;
                 lock (_gate)
                 {
-                    var choice = Choose(skill.Key, exclude);
+                    var choice = Choose(skill.Key, exclude, expectedSecondsPerRequest, transferBytes);
                     if (choice != null)
                     {
                         _outstanding[choice] = _outstanding.GetValueOrDefault(choice) + 1;
@@ -378,18 +389,48 @@ namespace SpawnDev.Hive
         private bool _planDirtyRemote;
 
         // Called under _gate.
-        private string? Choose(string skillKey, IReadOnlyCollection<string>? exclude)
+        private string? Choose(string skillKey, IReadOnlyCollection<string>? exclude, double expectedSeconds, long transferBytes)
         {
             if (_placement == null || !_placement.Placement.TryGetValue(skillKey, out var peers)) return null;
-            string? best = null; var bestCount = int.MaxValue;
+            var candidates = new List<RouteCandidate>();
             foreach (var p in peers)
             {
                 if (exclude?.Contains(p) == true || _stale.ContainsKey((p, skillKey))) continue;
                 if (p != SelfId && (!_sessions.TryGetValue(p, out var s) || s.Closed.IsCompleted)) continue;
-                var n = _outstanding.GetValueOrDefault(p);
-                if (n < bestCount) { best = p; bestCount = n; }
+                candidates.Add(new RouteCandidate(p, p == SelfId, _outstanding.GetValueOrDefault(p), _linkBytesPerSecond.TryGetValue(p, out var bps) ? bps : _o.DefaultBytesPerSecond));
+            }
+            return ChooseRoute(candidates, expectedSeconds, transferBytes);
+        }
+
+        internal readonly record struct RouteCandidate(string PeerId, bool IsSelf, int Outstanding, double BytesPerSecond);
+
+        /// <summary>
+        /// The router's choice (pure, for tests): the lowest (requests this router has outstanding there + 1) x seconds per request, plus
+        /// transferBytes over the link speed (zero for this device); ties keep the placement's order. With no transfer it is the fewest
+        /// outstanding, as before.
+        /// </summary>
+        internal static string? ChooseRoute(IReadOnlyList<RouteCandidate> candidates, double expectedSeconds, long transferBytes)
+        {
+            string? best = null; var bestScore = double.MaxValue;
+            foreach (var c in candidates)
+            {
+                var score = (c.Outstanding + 1) * Math.Max(expectedSeconds, 0.001) + (c.IsSelf ? 0 : transferBytes / Math.Max(1.0, c.BytesPerSecond));
+                if (score < bestScore) { best = c.PeerId; bestScore = score; }
             }
             return best;
+        }
+
+        private readonly Dictionary<string, double> _linkBytesPerSecond = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Reports a measured transfer to or from <paramref name="peerId"/> (bytes over the time it took), which the router uses to weigh
+        /// <c>transferBytes</c>. Kept as an average (EWMA, weight 0.3 on the newest).
+        /// </summary>
+        public void ReportTransfer(string peerId, long bytes, TimeSpan elapsed)
+        {
+            if (bytes <= 0 || elapsed <= TimeSpan.Zero) return;
+            var bps = bytes / elapsed.TotalSeconds;
+            lock (_gate) _linkBytesPerSecond[peerId] = _linkBytesPerSecond.TryGetValue(peerId, out var old) ? old * 0.7 + bps * 0.3 : bps;
         }
 
         private HiveDemandReport DemandReport(bool urgent)

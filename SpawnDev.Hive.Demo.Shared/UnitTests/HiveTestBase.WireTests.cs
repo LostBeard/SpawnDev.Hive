@@ -123,6 +123,25 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(advert.WireVersion == HiveWire.Version && HiveWire.Version == 2 && advert.Features!.SequenceEqual(new[] { "set-budget" }), "advert wire version / features");
         }
 
+        /// <summary>
+        /// The router weighs transfer (Lore's offload rule 3): with no transfer, the peer with the fewest outstanding requests wins; with a
+        /// large transfer, this device wins even with more queued; between two remote peers the faster link wins; ties keep placement order.
+        /// </summary>
+        [TestMethod]
+        public void Router_TransferBytes_WeighedAgainstLinkSpeed()
+        {
+            HiveNode.RouteCandidate C(string id, bool self, int outstanding, double bps) => new(id, self, outstanding, bps);
+            var local = C("me", true, 2, 0);
+            var remote = C("r", false, 0, 10_000_000);
+            Expect(HiveNode.ChooseRoute(new[] { local, remote }, 1.0, 0) == "r", "no transfer: fewest outstanding (remote, 0 vs 2)");
+            Expect(HiveNode.ChooseRoute(new[] { local, remote }, 1.0, 50_000_000) == "me", "50 MB at 10 MB/s (5 s) costs more than 2 extra queued seconds: local");
+            var slow = C("slow", false, 0, 1_000_000);
+            var fast = C("fast", false, 0, 100_000_000);
+            Expect(HiveNode.ChooseRoute(new[] { slow, fast }, 1.0, 10_000_000) == "fast", "the faster link wins");
+            Expect(HiveNode.ChooseRoute(new[] { C("a", false, 0, 1e7), C("b", false, 0, 1e7) }, 1.0, 1000) == "a", "a tie keeps placement order");
+            Expect(HiveNode.ChooseRoute(Array.Empty<HiveNode.RouteCandidate>(), 1.0, 0) == null, "no candidates");
+        }
+
         private static int FindSubsequence(byte[] hay, byte[] needle)
         {
             for (int i = 0; i + needle.Length <= hay.Length; i++)

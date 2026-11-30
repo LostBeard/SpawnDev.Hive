@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 (2026-11-30)
+
+- **The router weighs transfer** (Lore's offload rule 3: remote completion plus transfer must beat local).
+  `PickAsync(skill, seconds, requestId, transferBytes, exclude, ct)` scores each placed peer as (this router's outstanding requests
+  there + 1) x seconds, plus transferBytes over the measured link speed. This device costs no transfer.
+  `HiveNode.ReportTransfer(peerId, bytes, elapsed)` feeds the link speed (EWMA). Before any report a peer is assumed at
+  `HiveNodeOptions.DefaultBytesPerSecond` (10 MB/s). The old overload behaves as before. Test
+  `Router_TransferBytes_WeighedAgainstLinkSpeed` (red check: with the transfer term dropped, the local-versus-remote case fails).
+
 ## 0.2.1 (2026-11-30)
 
 Wire-compatible with 0.2.0: everything new rides on wire version 2's extension list and feature list, which is what they are for.
