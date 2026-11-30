@@ -333,6 +333,9 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
     - On RTC 2.5.3: hive-swarm-unit 58 s → 4.7 s, hive-swarm-test 61 s → 8.4 s; process-kill detection 6.4 s via the heartbeat.
     - Open (Data): adapter variants stream only through SendAsync in hive mode (base models stream).
     - **Next: the multi-machine real-model M2** (Seven and Data).
+    - **One-machine dry run of the multi-machine gate (Seven, 2026-11-30, GATEGAMER, 2 hive-peer processes + client on the RTX 2060, Data's 55f35a8):**
+      - Run 1 (Hive 0.2.4): 19/21. Both failures were one PLANNER bug: shares were fixed before placement, so a skill needing more than an equal part of a shared device's free memory (qwen3 2566 MB vs 2564 MB of 5129 MB free) was never re-placed after a stale report. **Fixed in Hive 0.2.5** (grow a SetBudget host's share when nothing fits within the shares; test `Planner_SharedDevice_SkillLargerThanEqualShare_PlacedByGrowingShare`).
+      - Run 2 (gate rebuilt on Hive 0.2.5 in the mirror): 21/22, 39.6 s; failover kill to detected 6.6 s. The remaining FAIL is the gate's (3) `Sends >= 2`: the coordinator re-placed from the unload advert before the request, so there was no 409 to see (served correctly on the first send). Timing-dependent check; Data decides.
   - **In-process gate: PASSED 2026-11-30 (Seven, SpawnDev.Hive 6652dff; desktop lane, 3 of 3 runs, ~22 s).**
     - Setup: four members over real `SwarmLink` sessions, each with a real `SwarmCoordinator` (L = 2 s), a `HiveNode` and a `HiveTestHost` with SpawnDev.AI's rules. Three 6 GB skills, 12 GB budgets.
     - Asserted, in order: D joins while s1 turns hot and is given s1; B is killed mid-traffic and its skill is placed again; the coordinator A is killed and the next term plans; every request completes, failing over where needed; no host ever exceeds its budget.
