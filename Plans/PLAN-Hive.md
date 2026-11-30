@@ -347,6 +347,13 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - Result: a CPU slice (invert + sharpen, one provided tensor) made the round trip in 850 ms. 0 of 18,432 values differ across the machines, and the spliced picture is identical. YODA: 1 session, 1 slice answered.
       - GPU byte-identical across machines waits for a second machine with the same backend.
       - Next (Lore): the executor places slices on peers itself (parallel remote slices), then VAE and text-encoder slices, then progress, previews and cancel across the wire.
+    - **Parallel remote slices (Lore, SpawnGen e2a97a7):** `ExecutionOptions.Remote` maps node ids to `IRemoteSliceRunner`. The executor starts every marked node's slice when the prompt starts, runs the rest locally, and awaits each remote result when needed. A failed slice fails the prompt at its node and cancels the others. On the RX 590 the Anima sampler went to the peer by itself and the local decode matched (0 of 196,608 values differ).
+    - **Placed by Hive (Lore, SpawnGen d81dfab, on SpawnDev.Hive 0.1.0 + Swarm 0.2.4):**
+      - `SpawnGenSkillHost : IHiveSkillHost` (Turns loads answer Ready; the queue comes from SlicePeer).
+      - `SliceSkills.Of` (key = hash of the sorted content ids).
+      - `HiveSliceRunner`: `PickAsync` per run; a refusal goes to `ReportStale`, a closed session to exclude, a null session runs locally.
+      - Test: three members in process, every pair over real sessions. The slice went to the peer holding both its models; when that peer dropped, the next request went to the other. Plain bytes both times, 4 green runs. Red check: a wrong advertised backend leaves no eligible peer, and the pick times out.
+      - Worked first time. Lore's one note, that a requester-only member needed a host, is fixed in SpawnDev.Hive 0.1.1 (`host: null`).
   - Then VAE decode and text-encoder slices, then progress, previews and cancel across the wire.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
