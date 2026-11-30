@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.2 (2026-11-30)
+
+Wire-compatible with 0.1.0 and 0.1.1.
+
+- **Placements from a different coordinator in the same term now win.** Two members can both coordinate one term (each claims
+  the lease while alone; it then converges on the higher rank WITHOUT a new term). A member compared placements by plan
+  sequence only, so it rejected the real coordinator's placements until that sequence passed its own. A placement is still
+  accepted only from the lease holder this member's own SwarmCoordinator names (Data checked that this cannot flip-flop).
+  Test `Node_PlacementOrdering_AcrossCoordinators` (red check: the old rule fails it).
+- **New test `Hive_OverSwarmConnector_RoutesAndFailsOver`**: three members meet through the tracker with SwarmConnector and
+  attach in OnSession (the production wiring), requests cross sessions, and a member's death fails over. Its first version
+  passed with `HiveNode.Attach` broken: requests started before the mesh formed, so every member had placed everything on
+  itself. It now waits for the full mesh and requires requests to cross a session. Red check: with Attach broken it fails on
+  both lanes.
+
 ## 0.1.1 (2026-11-30)
 
 - **A member may have no host** (`new HiveNode(coordinator, key, host: null)`): it only sends requests (Lore's SpawnGen

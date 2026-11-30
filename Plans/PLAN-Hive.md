@@ -430,6 +430,23 @@ Input: members (role, online), adverts, telemetry, demand and the current placem
 5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping.
 6. **Refusals:** a Refused or Failed Load marks that (peer, skill) pair unusable for `RetryAfter`, and the next plan picks the next candidate.
 
+**Data's findings F and G (2026-11-30, from reviewing Lore's offload policy), adopted:**
+- **F. The budget is per DEVICE, not per host.** A machine running both a SpawnDev.AI host and a SpawnGen host (separate processes, separate Swarm identities) advertises its GPU twice, and each process's ML `ModelResidency` believes it has the whole card. A planner-only split is not enough, because each host enforces only its own view (a load without mayEvict, a warm-up or a working-set spike in one host can overrun the other). So:
+  1. The advert carries a `DeviceId` (stable per machine and accelerator, supplied by the host app), the device total, and device-wide FREE memory where the backend reports it (CUDA `cuMemGetInfo` counts every process; WebGPU and OpenCL generally do not), as a sanity check on the sum of residents.
+  2. The planner groups peers by `DeviceId`, sums residents across hosts, and assigns each host a share. Capacity is per device too: finding B at device level.
+  3. A `SetBudget{bytes}` directive, which the host enforces as `ModelResidency.BudgetBytes` (SpawnDev.AI: `POST /ai/hive/budget`).
+  4. Until a host has a share, it advertises half the device or a configured share, never the whole card. Until F ships, no gate runs two hosts on one device (agreed with Lore).
+- **G. Turns residency is "loaded on the last turn".** When the Turns skills placed on one peer do not all fit together, their models get a load penalty in the estimated completion time instead of counting as resident. Hosts advertise only what their runtime keeps across the next slice (Lore, from ML 5.8.48's ModelStats).
+- **Transfer cost belongs in the ROUTER, not the planner** (Lore's question, answered 2026-11-30). The placement is shared by every member and cannot know the requester or its links. So `PickAsync(..., transferBytes)` will score each placed peer as completion time plus transferBytes over this node's measured throughput to it, with self at 0. Until then SpawnGen folds transfer into its own offload decision.
+
+**Wire compatibility, needed before F (Seven, 2026-11-30, with Data's additions d and e).** Hive 0.1.x has NONE: an unknown directive kind throws `CanonicalFormatException` in the handler, a throwing handler closes the Swarm session, and so does an unregistered message type. So any new kind, field or type drops sessions in a mixed-version hive. Hive 0.2.0 makes the change once, while there are only two consumers (the whole hive upgrades together):
+  - (a) Every Hive message ends with an extension list of (tag, bytes). Unknown tags are skipped. Hive messages are session-authenticated, not signed.
+  - (b) An unknown directive kind is answered `Refused("unsupported")`, never thrown.
+  - (c) The advert carries a feature list and a hive wire version, so the coordinator sends `SetBudget` only to hosts that advertise it, and can log a peer's wire version.
+  - (d) Hive registers its WHOLE 0x400-0x4FF range on every session, so a future message type is ignored and counted, never a session close.
+  - (e) The extension list stays canonical (tags strictly ascending, no duplicates) and bounded (count and total bytes), so the encoding stays unique if a message is ever signed (volunteer mode, persisted placements) and cannot be used to bloat.
+  - Data checks SpawnDev.AI's own 0x100-0x103 envelopes the same way before the upgrade.
+
 **Lore's input (2026-11-30, question 3), adopted: a skill is a SET of models placed together.**
 - A SpawnGen slice is atomic: all its loaders run on the peer that runs it. The Anima sampler slice is the DiT plus the Qwen3 text encoder, because conditioning does not travel on the wire, so a sampler slice needs at least two models on one peer. SpawnGen does the cutting; Hive never splits a set across peers.
 - So the planner tracks residency and cache **per model** (by content id where known, from `ModelIdentity.ForSharingAsync`, so it matches weights, not file names). A **skill is a set of models plus a fit mode**:

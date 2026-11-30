@@ -257,14 +257,32 @@ namespace SpawnDev.Hive
             });
         }
 
+        private string? _placementFrom;
+
+        /// <summary>
+        /// Whether a placement from <paramref name="from"/> (already checked to be the current lease holder) replaces the one held. Within
+        /// one coordinator, newer means a higher (term, plan sequence). From a DIFFERENT coordinator, a placement of the same or a higher
+        /// term replaces it: two members can both coordinate in one term (each claims while alone; the lease then converges on the higher
+        /// rank WITHOUT a new term), and their plan sequences are unrelated, so comparing them would keep a former coordinator's stale
+        /// placement until the new one's sequence caught up. Only an older term is refused.
+        /// </summary>
+        internal static bool SupersedesPlacement(HivePlacementMessage? held, string? heldFrom, HivePlacementMessage incoming, string from)
+        {
+            if (held == null) return true;
+            if (incoming.Term != held.Term) return incoming.Term > held.Term;
+            if (!string.Equals(from, heldFrom, StringComparison.Ordinal)) return true;
+            return incoming.PlanSeq > held.PlanSeq;
+        }
+
         private void OnPlacement(string from, HivePlacementMessage p)
         {
             if (from != CoordinatorId) return;
             TaskCompletionSource signal;
             lock (_gate)
             {
-                if (_placement != null && (p.Term < _placement.Term || (p.Term == _placement.Term && p.PlanSeq <= _placement.PlanSeq))) return;
+                if (!SupersedesPlacement(_placement, _placementFrom, p, from)) return;
                 _placement = p;
+                _placementFrom = from;
                 foreach (var k in _stale.Keys.ToList()) _stale.Remove(k); // a newer placement supersedes local staleness marks
                 signal = _placementSignal;
                 _placementSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

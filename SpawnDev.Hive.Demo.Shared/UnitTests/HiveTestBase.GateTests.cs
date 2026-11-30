@@ -142,6 +142,82 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         private static string Ids(Gate g, IEnumerable<string> ids) => string.Join(",", ids.Select(id => g.Members.FirstOrDefault(m => m.Node.SelfId == id)?.Name ?? id[..8]));
 
         /// <summary>
+        /// The production wiring: three members meet through the test server's tracker with SwarmConnector (not SwarmLink), each
+        /// attaching its coordinator and HiveNode in OnSession before starting the session. Requests from every member are served,
+        /// each by a peer the placement names; then one member's process dies (its connector and node disposed) and requests still
+        /// complete, failing over.
+        /// </summary>
+        [TestMethod(Timeout = 180_000)]
+        public async Task Hive_OverSwarmConnector_RoutesAndFailsOver()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var names = new[] { "A", "B", "C" };
+            var keys = new List<SwarmKey>();
+            foreach (var _ in names) keys.Add(await SwarmKey.GenerateAsync(Crypto));
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                names.Select((n, i) => new SwarmMember(keys[i].PublicKey, SwarmRole.Coordinator, (ushort)(30 - i * 10), n, 1)).ToArray(),
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            var g = new Gate();
+            var connectors = new Dictionary<string, SwarmConnector>();
+            var sessionCount = new ConcurrentDictionary<string, int>();
+            try
+            {
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey);
+                    Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry");
+                    var m = await NewGateMemberAsync(names[i], keys[i], v, new HiveTestHost("test", 12 * GBx, new[] { "s1", "s2" }, TimeSpan.FromMilliseconds(200)));
+                    g.Members.Add(m);
+                    var c = new SwarmConnector(Crypto, keys[i], v, TrackerUrl)
+                    {
+                        ConfigureSocket = TrackerSocketOptions,
+                        OnSession = s => { WireEnd(g, m, s); s.Start(); sessionCount.AddOrUpdate(m.Name, 1, (_, n) => n + 1); return Task.CompletedTask; },
+                    };
+                    connectors[names[i]] = c;
+                }
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                foreach (var c in connectors.Values) await c.StartAsync();
+                // Wait for the full mesh before any request: until then each member is alone, claims the lease for itself and places
+                // everything on itself (that is how a first version of this test passed with routing broken).
+                var meshBy = DateTime.UtcNow.AddSeconds(60);
+                while (names.Any(n => sessionCount.GetValueOrDefault(n) < 2))
+                {
+                    if (DateTime.UtcNow > meshBy) throw new Exception($"the mesh did not form within 60 s: {string.Join(",", names.Select(n => $"{n}:{sessionCount.GetValueOrDefault(n)}"))}");
+                    await Task.Delay(200);
+                }
+                var skills = new[] { new HiveSkill("s1", new[] { new HiveModel("s1", 6 * GBx) }), new HiveSkill("s2", new[] { new HiveModel("s2", 6 * GBx) }) };
+                // Sessions form through the tracker; the first picks wait for them and for the first placement.
+                var reqs = Enumerable.Range(0, 12).Select(i => (g.Members[i % 3], skills[i % 2])).ToList();
+                var first = await BurstAsync(g, reqs, 100, 150);
+                Expect(first.Count == 12, "requests lost before the kill");
+                // Two 6 GB skills at low demand get one peer each, so at least one member lacks each skill: requests MUST cross a session.
+                // (A first version passed with HiveNode.Attach broken, every member having placed everything on itself.)
+                var remote = reqs.Zip(first, (r, by) => r.Item1.Name != by).Count(x => x);
+                Expect(remote > 0, $"no request crossed a session: every one was served by its requester ({string.Join(",", first)})");
+                var victim = g.Members.Single(m => m.Name == first.GroupBy(x => x).OrderByDescending(x => x.Count()).First().Key); // the busiest server
+                victim.Killed = true;
+                await connectors[victim.Name].DisposeAsync();
+                victim.Node.Dispose(); victim.Coordinator.Dispose();
+                var survivors = g.Members.Where(m => !m.Killed).ToArray();
+                var reqs2 = Enumerable.Range(0, 10).Select(i => (survivors[i % survivors.Length], skills[i % 2])).ToList();
+                var after = await BurstAsync(g, reqs2, 100, 150);
+                Expect(after.Count == 10 && after.All(by => by != victim.Name), $"after {victim.Name} died: served by {string.Join(",", after)}");
+                Expect(reqs2.Zip(after, (r, by) => r.Item1.Name != by).Any(x => x), $"after the kill no request crossed a session ({string.Join(",", after)})");
+            }
+            catch (Exception ex)
+            {
+                throw new Exception(ex.Message + " || STATE: " + string.Join(" ", g.Members.Select(m => $"{m.Name}{(m.Killed ? "(killed)" : "")}={m.Node.DebugState()}")) + " || LOG: " + string.Join(" | ", g.Log));
+            }
+            finally
+            {
+                foreach (var (n, c) in connectors) if (!g[n].Killed) await c.DisposeAsync();
+                foreach (var m in g.Members.Where(m => !m.Killed)) { m.Node.Dispose(); m.Coordinator.Dispose(); }
+            }
+        }
+
+        /// <summary>
         /// A member with no host (it only sends requests: Lore's SpawnGen requester) is never placed on, yet routes requests and, holding
         /// the Swarm lease, plans for the hive. R (no host, ranked first, so it coordinates) and A (a host) over a real session: R's
         /// requests are served by A, and no placement ever names R.

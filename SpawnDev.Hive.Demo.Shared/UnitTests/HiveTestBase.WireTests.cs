@@ -1,3 +1,4 @@
+using SpawnDev.Hive;
 using SpawnDev.Hive.Planning;
 using SpawnDev.Hive.Wire;
 using SpawnDev.Swarm.Canonical;
@@ -81,6 +82,24 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var dup = new CanonicalWriter().Tag("spawndev.hive/placement/v1").U64(1).U64(1)
                 .List(new[] { "chat", "chat" }, (w, k) => w.String(k).List(new[] { "p" }, (w2, p) => w2.String(p))).ToArray();
             Throws<CanonicalFormatException>(() => HiveWire.DecodePlacement(dup), "a skill twice in a placement");
+        }
+
+        /// <summary>
+        /// Placement ordering across coordinators. From the same coordinator a higher (term, plan sequence) wins. From a different
+        /// coordinator in the SAME term the new one wins whatever its sequence (two members can coordinate one term before the lease
+        /// converges, and their sequences are unrelated). An older term never wins.
+        /// </summary>
+        [TestMethod]
+        public void Node_PlacementOrdering_AcrossCoordinators()
+        {
+            HivePlacementMessage P(ulong term, ulong seq) => new(term, seq, new Dictionary<string, IReadOnlyList<string>>());
+            Expect(HiveNode.SupersedesPlacement(null, null, P(1, 1), "a"), "the first placement");
+            Expect(HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 6), "a"), "same coordinator, higher sequence");
+            Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 5), "a"), "same coordinator, same sequence (a repeat)");
+            Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 4), "a"), "same coordinator, lower sequence (reordered)");
+            Expect(HiveNode.SupersedesPlacement(P(1, 20), "b", P(1, 2), "a"), "a different coordinator in the same term must win (b planned alone up to 20)");
+            Expect(HiveNode.SupersedesPlacement(P(1, 20), "b", P(2, 1), "a"), "a higher term wins");
+            Expect(!HiveNode.SupersedesPlacement(P(3, 1), "b", P(2, 99), "a"), "an older term never wins");
         }
 
         private static int FindSubsequence(byte[] hay, byte[] needle)
