@@ -66,7 +66,7 @@ namespace SpawnDev.Hive.Planning
                     var (missing, mayEvict) = Admit(w, d.Skill);
                     Reserve(w, d, want[key]);
                     placement[key].Add(w.Peer.PeerId);
-                    if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict));
+                    if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict.Count > 0 ? mayEvict : null));
                 }
             }
 
@@ -98,7 +98,7 @@ namespace SpawnDev.Hive.Planning
                 var free = models.Where(k => !w.Resident[k].Pinned).OrderBy(k => k, StringComparer.Ordinal).ToList();
                 if (free.Count == 0) continue;
                 foreach (var k in free) w.Remove(k);
-                unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, Array.Empty<string>()));
+                unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, null));
             }
 
             return new HivePlan(

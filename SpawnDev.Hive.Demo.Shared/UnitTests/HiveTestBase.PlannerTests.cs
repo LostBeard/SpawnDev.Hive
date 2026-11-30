@@ -28,7 +28,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         private static string Show(HivePlan plan) =>
             "placement {" + string.Join("; ", plan.Placement.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key}: {string.Join(",", p.Value)}")) + "} " +
             "retiring {" + string.Join("; ", plan.Retiring.Select(p => $"{p.Key}: {string.Join(",", p.Value)}")) + "} " +
-            "directives [" + string.Join("; ", plan.Directives.Select(d => $"{d.Kind} {d.SkillKey}@{d.PeerId} models={string.Join(",", d.Models)} mayEvict={string.Join(",", d.MayEvict)}")) + "]";
+            "directives [" + string.Join("; ", plan.Directives.Select(d => $"{d.Kind} {d.SkillKey}@{d.PeerId} models={string.Join(",", d.Models)} mayEvict={(d.MayEvict == null ? "omitted" : string.Join(",", d.MayEvict))}")) + "]";
 
         private static IReadOnlyList<string> On(HivePlan plan, string skill) => plan.Placement.TryGetValue(skill, out var p) ? p : Array.Empty<string>();
 
@@ -49,7 +49,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var chat = Skill("chat");
             var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("a"), Peer("b", cached: new[] { "chat" }) }, new[] { Want(chat) }));
             Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected chat on b (cached): {Show(plan)}");
-            Expect(plan.Directives.Count == 1 && plan.Directives[0] is { Kind: HiveDirectiveKind.Load, PeerId: "b", SkillKey: "chat" }, $"expected one Load on b: {Show(plan)}");
+            Expect(plan.Directives.Count == 1 && plan.Directives[0] is { Kind: HiveDirectiveKind.Load, PeerId: "b", SkillKey: "chat", MayEvict: null }, $"expected one Load on b with mayEvict omitted (it fits): {Show(plan)}");
         }
 
         /// <summary>A model that does not fit a peer's budget (and nothing there can be evicted) goes to a peer where it fits.</summary>
@@ -74,7 +74,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var load = plan.Directives.SingleOrDefault(d => d.Kind == HiveDirectiveKind.Load);
             Expect(load != null && load.PeerId == "a", $"expected a Load on a: {Show(plan)}");
             // 9 GB used of 10, 4 needed: free 1, so 3 GB must go: exactly the oldest ("older").
-            Expect(load!.MayEvict.SequenceEqual(new[] { "older" }), $"expected mayEvict [older] only: {Show(plan)}");
+            Expect(load!.MayEvict != null && load.MayEvict.SequenceEqual(new[] { "older" }), $"expected mayEvict [older] only: {Show(plan)}");
         }
 
         /// <summary>A pinned model, a model with requests in flight, and a model still loading are never named for eviction.</summary>
@@ -88,7 +88,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             });
             var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, Peer("b", budget: 10 * GB) }, new[] { Want(chat) }));
             Expect(On(plan, "chat").SequenceEqual(new[] { "b" }), $"expected chat on b (nothing on a may be evicted): {Show(plan)}");
-            Expect(plan.Directives.All(d => d.MayEvict.Count == 0), $"nothing may be named for eviction: {Show(plan)}");
+            Expect(plan.Directives.All(d => d.MayEvict == null), $"nothing may be named for eviction (mayEvict omitted): {Show(plan)}");
         }
 
         /// <summary>A peer that left is absent from the snapshot: its skill is placed again on a live peer.</summary>

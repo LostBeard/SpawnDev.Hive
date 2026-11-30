@@ -82,8 +82,11 @@ namespace SpawnDev.Hive.Planning
     /// <param name="Kind">Load or unload.</param>
     /// <param name="SkillKey">The skill.</param>
     /// <param name="Models">The model keys to load (those missing) or unload (those no other placed skill there needs).</param>
-    /// <param name="MayEvict">For a Load: the only models the host may drop to make room (Data's finding A). Empty otherwise.</param>
-    public sealed record HiveDirective(string PeerId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models, IReadOnlyList<string> MayEvict);
+    /// <param name="MayEvict">For a Load that needs room: the only models the host may drop (Data's finding A). NULL (omitted on the wire) when the
+    /// planner names no victims: the host loads normally and reports any eviction its own residency makes (Data's interim contract,
+    /// 2026-11-30: SpawnDev.AI refuses any mayEvict with 501 until ML can constrain victims). An empty list will mean "drop nothing" once
+    /// hosts support it; the planner does not send it yet.</param>
+    public sealed record HiveDirective(string PeerId, HiveDirectiveKind Kind, string SkillKey, IReadOnlyList<string> Models, IReadOnlyList<string>? MayEvict);
 
     /// <summary>The planner's output.</summary>
     /// <param name="Placement">Skill key to peer ids, best first: where routers send new requests.</param>
