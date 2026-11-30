@@ -406,7 +406,7 @@ Every other member advertises, reports demand, obeys directives and keeps the la
 Input: members (role, online), adverts, telemetry, demand and the current placement. Output: the new placement and the directive list. Same input, same output, so it is unit-testable without peers. Rules, in order:
 1. **Drop the dead.** A member that left, or whose session closed, loses all its placements. Its skills with demand become unplaced.
 2. **Replicas per skill:** `want = clamp(ceil(demandRate x estSecondsPerRequest / targetUtilisation), 1, MaxReplicas)` for a skill with demand. A skill above `HotThreshold` gets at least 2, for redundancy. A skill with no demand for `IdleWindow` gets 0.
-3. **Candidates, in order:**
+3. **Candidates** (revised while building: estimated completion time is the main key, with a load or download penalty, rather than "resident first, cached next". A strict tier order would stack hot skills on one busy peer, which is finding B's failure):
    1. already resident;
    2. cached (no download);
    3. lowest estimated completion time: the PEER's total queue (queued + active, all skills) plus this request, times the measured seconds per request, falling back to the advert's device class until telemetry exists (finding B);
@@ -416,6 +416,14 @@ Input: members (role, online), adverts, telemetry, demand and the current placem
 4. **Fit:** place on a candidate only if the expected bytes fit its free budget. If not, the planner may evict there only idle, unpinned, unleased, not-loading skills with no demand, LRU first, and it names them in the Load's `mayEvict`. It never evicts a skill with requests in flight; that eviction waits for a later plan.
 5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping.
 6. **Refusals:** a Refused or Failed Load marks that (peer, skill) pair unusable for `RetryAfter`, and the next plan picks the next candidate.
+
+**Lore's input (2026-11-30, question 3), adopted: a skill is a SET of models placed together.**
+- A SpawnGen slice is atomic: all its loaders run on the peer that runs it. The Anima sampler slice is the DiT plus the Qwen3 text encoder, because conditioning does not travel on the wire, so a sampler slice needs at least two models on one peer. SpawnGen does the cutting; Hive never splits a set across peers.
+- So the planner tracks residency and cache **per model** (by content id where known, from `ModelIdentity.ForSharingAsync`, so it matches weights, not file names). A **skill is a set of models plus a fit mode**:
+  - `Sum`: the models stay resident together, as in SpawnDev.AI (a one-model set whose key is `AiHiveAssignment.Id`). The missing bytes must fit the free budget, after naming evictions in `mayEvict`.
+  - `Turns`: the host loads the models in turns, as in SpawnGen on an 8 GB card (`MlRuntime.MakeRoomAsync`). Fit is `max(model) <= budget`. The host evicts for itself, so there is no `mayEvict`. The sum still costs load and swap time, so it enters the score.
+- **Hard constraint `Backend == X`** (SpawnGen's `SliceBackend`, `AcceleratorType/Name`) wherever a byte-identical result matters. Peers advertise their backend string. A soft "same backend preferred" can come later, for interactive use.
+- **Router API for SpawnGen: `Place(models, constraints) -> one peer`.** Score: bytes of the set already resident there, then cached, then what is left to download, then estimated completion time. SpawnGen's slices are placed on demand and loaded by the peer's executor, so they need no Load directive. The planner's directives serve the long-lived SpawnDev.AI skills.
 
 ### Router: `HiveRouter.PickAsync(Skill, CancellationToken)`
 - **Choice:** among the placement's peers for the skill, the one with the lowest estimated completion time (queue depth x seconds per request), from local counts plus the last telemetry. It returns that peer's session.
