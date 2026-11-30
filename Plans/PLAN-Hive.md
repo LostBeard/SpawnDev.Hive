@@ -399,6 +399,11 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
     - Hive has no worker code yet. This is Hive work (Seven), next after the multi-machine M2.
     - **SpawnGen phase 1 (Lore, agreed 2026-11-30):** SpawnGen's browser engine runs IN THE PAGE (WebGPU, models in OPFS), so the elected leader tab is both the Swarm member and the compute host. Non-leader tabs run their own prompts locally and reach the hive only through the leader (BroadcastChannel / MessagePort) as host-less requesters; the UI says so. Moving the engine to a worker later drops into the split above without changing the Swarm side.
     - **Before any UI (Lore):** SpawnGen.Server as a headless GPU member (SlicePeer + SpawnGenSkillHost + HiveNode), configured from a folder: persistent device key (Swarm 0.2.8 export/import), pinned root / HiveId, registry bytes, tracker URL. Enrolment by exchanging registry bytes until pairing signaling lands.
+    - **Browser Studio in a hive: WORKING (Lore, 2026-11-30, SpawnGen 1522a74 on Swarm 0.2.10).**
+      - The Studio's device key is `SwarmKey.LoadOrCreateAsync(crypto, "spawngen-device")` (non-extractable, IndexedDB); the public, signed membership parts (pinned root, registry) are in localStorage.
+      - Real-process test `drive-hive-persist.js`, 10/10, red-checked: after a reload the same device resumes and the owner meets it again; "Make this the hive tab" moves membership to another tab as the same device; "Leave the hive" forgets it.
+      - **Final gate:** Chrome offloads the SD-Turbo example's sampler and VAE decode to the desktop peer: **28 s vs 125 s** locally, and the browser never downloads the weights.
+      - The desktop member keeps its key in the hive folder file (user-only ACL) for now.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
 - **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
 
