@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3 (2026-11-30)
+
+- **`IHiveSkillHost.CanServeLocally(skill)`** (default false; Lore). The router only chose among the placement's peers, so when the
+  planner placed a skill elsewhere, a requester that could have run it itself never got the zero-transfer advantage. A host that
+  returns true makes this device a router candidate for its OWN requests (zero transfer), even where the skill is not placed.
+  - SpawnGen's Turns host: true when the slice's models are cached and each fits.
+  - SpawnDev.AI: false, since an unplaced model is not loaded.
+  - The planner still owns placement for everyone else's requests.
+  - Test `Router_LocalCapableRequester_IsCandidateWhenUnplaced` (live sessions). A 50 MB request stays on the capable requester,
+    while a request with no transfer goes to the placed peer. Red check: without the local candidate, the 50 MB case fails.
+
 ## 0.2.2 (2026-11-30)
 
 - **The router weighs transfer** (Lore's offload rule 3: remote completion plus transfer must beat local).

@@ -41,6 +41,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         public long DeviceTotalBytes { get; init; }
         /// <summary>Whether this host applies SetBudget.</summary>
         public bool SupportsSetBudget { get; init; }
+        /// <summary>What <see cref="CanServeLocally"/> answers (tests).</summary>
+        public bool ServesLocally { get; set; }
+
+        /// <summary>Whether this host would serve the skill for its own requests although unplaced here.</summary>
+        public bool CanServeLocally(HiveSkill skill) => ServesLocally;
+
         /// <summary>Budgets applied by SetBudget, in order.</summary>
         public List<long> BudgetsSet { get; } = new();
 

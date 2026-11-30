@@ -352,7 +352,7 @@ namespace SpawnDev.Hive
                 Task waitFor;
                 lock (_gate)
                 {
-                    var choice = Choose(skill.Key, exclude, expectedSecondsPerRequest, transferBytes);
+                    var choice = Choose(skill, exclude, expectedSecondsPerRequest, transferBytes);
                     if (choice != null)
                     {
                         _outstanding[choice] = _outstanding.GetValueOrDefault(choice) + 1;
@@ -389,16 +389,24 @@ namespace SpawnDev.Hive
         private bool _planDirtyRemote;
 
         // Called under _gate.
-        private string? Choose(string skillKey, IReadOnlyCollection<string>? exclude, double expectedSeconds, long transferBytes)
+        private string? Choose(HiveSkill skill, IReadOnlyCollection<string>? exclude, double expectedSeconds, long transferBytes)
         {
-            if (_placement == null || !_placement.Placement.TryGetValue(skillKey, out var peers)) return null;
+            var skillKey = skill.Key;
             var candidates = new List<RouteCandidate>();
+            // This device, when its host can serve the skill for its own requests although it is not placed here (zero transfer).
+            var local = _host != null && exclude?.Contains(SelfId) != true && !_stale.ContainsKey((SelfId, skillKey)) && _host.CanServeLocally(skill);
+            if (_placement == null || !_placement.Placement.TryGetValue(skillKey, out var peers))
+            {
+                if (!local) return null;
+                peers = Array.Empty<string>();
+            }
             foreach (var p in peers)
             {
                 if (exclude?.Contains(p) == true || _stale.ContainsKey((p, skillKey))) continue;
                 if (p != SelfId && (!_sessions.TryGetValue(p, out var s) || s.Closed.IsCompleted)) continue;
                 candidates.Add(new RouteCandidate(p, p == SelfId, _outstanding.GetValueOrDefault(p), _linkBytesPerSecond.TryGetValue(p, out var bps) ? bps : _o.DefaultBytesPerSecond));
             }
+            if (local && !candidates.Any(c => c.IsSelf)) candidates.Add(new RouteCandidate(SelfId, true, _outstanding.GetValueOrDefault(SelfId), 0));
             return ChooseRoute(candidates, expectedSeconds, transferBytes);
         }
 

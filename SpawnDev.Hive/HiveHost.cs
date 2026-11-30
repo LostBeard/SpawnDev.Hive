@@ -55,6 +55,14 @@ namespace SpawnDev.Hive
         /// </summary>
         Task<HiveHostResult> SetBudgetAsync(long budgetBytes) => Task.FromResult(new HiveHostResult(HiveAckStatus.Refused, "this host does not apply budgets"));
 
+        /// <summary>
+        /// Whether this host could serve <paramref name="skill"/> for its OWN requests right now even though the planner did not place it
+        /// here (Lore, 2026-11-30): then the router counts this device as a candidate, at zero transfer, so a large request stays local
+        /// when that is cheaper. Default false: a Sum host (SpawnDev.AI) does not hold an unplaced model and would refuse. A Turns host
+        /// that loads at run time (SpawnGen) returns true when the models are cached and each fits its budget.
+        /// </summary>
+        bool CanServeLocally(HiveSkill skill) => false;
+
         /// <summary>Raised when the state changed (a load finished, an eviction, telemetry moved), so the peer re-advertises.</summary>
         event Action? Changed;
     }

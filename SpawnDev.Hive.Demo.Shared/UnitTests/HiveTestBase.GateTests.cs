@@ -308,6 +308,49 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             }
         }
 
+        /// <summary>
+        /// A requester whose host can serve a skill locally (CanServeLocally) is a router candidate even though the planner placed the
+        /// skill only on A: with a large transfer it routes to itself, with none it routes to the placed peer. Without CanServeLocally it
+        /// only ever routes to A.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Router_LocalCapableRequester_IsCandidateWhenUnplaced()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kr = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kr.PublicKey, SwarmRole.Coordinator, 10, "R", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var g = new Gate();
+            var a = await NewGateMemberAsync("A", ka, await V(), new HiveTestHost("test", 12 * GBx, new[] { "s1" }, TimeSpan.FromMilliseconds(100)));
+            // R has nothing on disk, so the planner places s1 on A only; but R's host says it could serve s1 itself.
+            var r = await NewGateMemberAsync("R", kr, await V(), new HiveTestHost("test", 12 * GBx, Array.Empty<string>(), TimeSpan.Zero) { ServesLocally = true });
+            g.Members.Add(a); g.Members.Add(r);
+            var skill = new HiveSkill("s1", new[] { new HiveModel("s1", 4 * GBx) });
+            try
+            {
+                await LinkAsync(g, a, r);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                // Wait for a placement of s1 on A (A's request makes demand).
+                using (var first = await a.Node.PickAsync(skill, 0.1, Guid.NewGuid())) { }
+                var by = DateTime.UtcNow.AddSeconds(20);
+                while (r.Node.Placement?.Placement.ContainsKey("s1") != true && DateTime.UtcNow < by) await Task.Delay(100);
+                Expect(r.Node.Placement?.Placement.TryGetValue("s1", out var placed) == true && placed.SequenceEqual(new[] { a.Node.SelfId }), "expected s1 placed on A only");
+                using (var big = await r.Node.PickAsync(skill, 0.1, Guid.NewGuid(), transferBytes: 50_000_000))
+                    Expect(big.PeerId == r.Node.SelfId && big.Session == null, "a 50 MB request should stay on the capable requester");
+                using (var small = await r.Node.PickAsync(skill, 0.1, Guid.NewGuid(), transferBytes: 0))
+                    Expect(small.PeerId == a.Node.SelfId, "with no transfer the placed peer A should win");
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
         private static async Task<T> Within<T>(Task<T> task, int ms, string what)
         {
             if (await Task.WhenAny(task, Task.Delay(ms)) != task) throw new Exception($"timed out after {ms} ms waiting for {what}");
