@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5 (2026-11-30)
+
+No API or wire change; interoperates with 0.2.x.
+
+- **Planner fix, shared devices (finding F).** Shares were fixed before placement (held bytes plus an equal part of the device's
+  free memory), and a skill was placed only within a share. So a skill needing more than an equal part of the free memory was
+  never placed, though the device had room. Found by Seven's one-machine dry run of SpawnDev.AI's multi-machine M2 gate: after a
+  stale report, qwen3:1.7b (2566 MB) needed a 2564 MB share of 5129 MB free, so it stayed unplaced and the request was lost.
+  Now, when nothing fits within the shares, a host on a shared device that applies SetBudget takes the device's unclaimed memory;
+  after placement its share becomes what it will hold and the other hosts split the rest. When no host outgrows its share, plans
+  are exactly as before (the squeeze still keeps one model per even share).
+- Test `Planner_SharedDevice_SkillLargerThanEqualShare_PlacedByGrowingShare`, red-checked (fallback off: not placed, as in the
+  dry run; post-placement shares off: the loader's budget does not cover the load).
+
 ## 0.2.4 (2026-11-30)
 
 On SpawnDev.Swarm 0.2.7 (SpawnDev.RTC 2.5.3, SpawnDev.SIPSorcery 10.0.14). No API or wire change; interoperates with 0.2.x.

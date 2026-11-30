@@ -207,6 +207,36 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(budgets.Count == 2 && budgets.All(d => d.BudgetBytes == 6 * GB) && budgets[0].PeerId == "a" && budgets[1].PeerId == "b", $"expected SetBudget 6 GB to a and b: {Show(plan)}");
         }
 
+        /// <summary>
+        /// Finding F, a skill larger than an equal part of a shared device's free memory (SpawnDev.AI M2 dry run, 2026-11-30): a holds
+        /// a 2 GB model, so the 12 GB device's 10 GB free split equally gives a and b 5 GB each, but the wanted skill needs 6 GB. Nowhere
+        /// fits within the shares, so a host that applies SetBudget takes the device's unclaimed memory: the skill is placed with a
+        /// Load, the loader's SetBudget covers it, the other host keeps what it holds, and the budgets never exceed the device.
+        /// </summary>
+        [TestMethod]
+        public void Planner_SharedDevice_SkillLargerThanEqualShare_PlacedByGrowingShare()
+        {
+            // Each host's current budget is the share an earlier SetBudget gave it (held + an equal part of the free rest).
+            HivePeerState Shared(string id, long budget, params HiveResidentModel[] resident) => new(id, "cuda", budget, resident, new[] { "small", "large" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
+            var a = Shared("a", 7 * GB, Res("small", 2 * GB));
+            var b = Shared("b", 5 * GB);
+            // small is placed on a (kept by stability, so it cannot be evicted for large), as smollm2 was in the dry run.
+            var current = new Dictionary<string, IReadOnlyList<string>> { ["small"] = new[] { "a" } };
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, b }, new[] { Want(Skill("large", 6 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.05) }, current));
+            Expect(On(plan, "small").SequenceEqual(new[] { "a" }), $"small should stay on a: {Show(plan)}");
+            var on = On(plan, "large");
+            Expect(on.Count == 1, $"the 6 GB skill should be placed on one host of the 12 GB device (10 GB free): {Show(plan)}");
+            var loader = on[0];
+            Expect(plan.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.PeerId == loader && d.SkillKey == "large"), $"no Load for the large skill on {loader}: {Show(plan)}");
+            var budgets = plan.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).ToDictionary(d => d.PeerId, d => d.BudgetBytes);
+            long held(string id) => (id == "a" ? 2 * GB : 0) + (id == loader ? 6 * GB : 0);
+            long Budget(string id) => budgets.TryGetValue(id, out var bb) ? bb : (id == "a" ? a : b).BudgetBytes;
+            foreach (var id in new[] { "a", "b" })
+                Expect(Budget(id) >= held(id), $"{id}'s budget ({Budget(id) / GB} GB) does not cover what it will hold ({held(id) / GB} GB): {Show(plan)}");
+            Expect(Budget("a") + Budget("b") <= 12 * GB, $"the budgets exceed the 12 GB device: a {Budget("a")}, b {Budget("b")}: {Show(plan)}");
+            Expect(plan.Directives.All(d => d.Kind != HiveDirectiveKind.Unload && (d.MayEvict == null || d.MayEvict.Count == 0)), $"nothing should be unloaded or evicted: {Show(plan)}");
+        }
+
         /// <summary>Finding F, a host that cannot apply SetBudget: none is sent, and the plan still stays within min(advertised, share).</summary>
         [TestMethod]
         public void Planner_SharedDevice_NoSetBudgetWhenUnsupported()

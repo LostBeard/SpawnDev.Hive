@@ -63,8 +63,14 @@ namespace SpawnDev.Hive.Planning
                 while (placement[key].Count < want[key])
                 {
                     var w = BestCandidate(work, d, o, unusable, exclude: placement[key]);
+                    // Nowhere fits within the device shares: a host on a shared device that applies SetBudget may take the device's
+                    // unclaimed memory (its share grows to hold the load; the others split the rest). Before this, a skill needing more
+                    // than an equal part of a shared device's free memory was never placed, though the device had room (SpawnDev.AI
+                    // M2 dry run 2026-11-30: qwen3 2566 MB vs a 2564 MB share, 5129 MB free).
+                    var grow = false;
+                    if (w == null) { w = BestCandidate(work, d, o, unusable, exclude: placement[key], grow: true); grow = w != null; }
                     if (w == null) break; // nowhere it fits: placed on fewer peers than wanted
-                    var (missing, mayEvict) = Admit(w, d.Skill);
+                    var (missing, mayEvict) = Admit(w, d.Skill, grow);
                     Reserve(w, d, want[key]);
                     placement[key].Add(w.Peer.PeerId);
                     if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict.Count > 0 ? mayEvict : null));
@@ -102,6 +108,8 @@ namespace SpawnDev.Hive.Planning
                 unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, null));
             }
 
+            GrowDeviceShares(work);
+
             // Finding F: hosts on a shared device that can apply it get their share as their budget, when it moved enough.
             var budgets = new List<HiveDirective>();
             foreach (var w in work)
@@ -128,7 +136,35 @@ namespace SpawnDev.Hive.Planning
                 var held = hosts.Select(w => w.Resident.Values.Sum(r => r.Bytes)).ToList();
                 var free = Math.Max(0, total - held.Sum());
                 for (int i = 0; i < hosts.Count; i++)
+                {
                     hosts[i].Share = held[i] + free / hosts.Count + (i < free % hosts.Count ? 1 : 0);
+                    hosts[i].DeviceGroup = hosts;
+                    hosts[i].DeviceTotal = total;
+                }
+            }
+        }
+
+        // After placement: a host whose planned holdings outgrew its share (a grow placement) gets exactly those holdings as its
+        // share; the other hosts on the device keep theirs and split what is left beyond their holdings equally. When no host
+        // outgrew its share, the shares stay as AssignDeviceShares set them, so ordinary plans are unchanged.
+        private static void GrowDeviceShares(List<PeerWork> work)
+        {
+            foreach (var hosts in work.Where(w => w.DeviceGroup != null).Select(w => w.DeviceGroup!).Distinct())
+            {
+                var holds = hosts.Select(w => w.Resident.Values.Sum(r => r.Bytes)).ToList();
+                if (!hosts.Where((w, i) => w.Share is long s && holds[i] > s).Any()) continue;
+                var total = hosts[0].DeviceTotal;
+                var grown = hosts.Select((w, i) => w.Share is long s && holds[i] > s).ToList();
+                var others = grown.Count(g => !g);
+                var rest = Math.Max(0, total - holds.Sum());
+                int k = 0;
+                for (int i = 0; i < hosts.Count; i++)
+                {
+                    if (grown[i] && others > 0) { hosts[i].Share = holds[i]; continue; }
+                    var n = others > 0 ? others : hosts.Count;
+                    hosts[i].Share = holds[i] + rest / n + (k < rest % n ? 1 : 0);
+                    k++;
+                }
             }
         }
 
@@ -171,31 +207,31 @@ namespace SpawnDev.Hive.Planning
 
         // The best peer for one more replica: eligible, usable, not excluded, and the skill fits (rule 4). Lowest completion time,
         // then most free budget, then mains power, then the lower peer id.
-        private static PeerWork? BestCandidate(List<PeerWork> work, HiveSkillDemand d, HivePlannerOptions o, HashSet<(string, string)> unusable, IEnumerable<string> exclude)
+        private static PeerWork? BestCandidate(List<PeerWork> work, HiveSkillDemand d, HivePlannerOptions o, HashSet<(string, string)> unusable, IEnumerable<string> exclude, bool grow = false)
         {
             var ex = new HashSet<string>(exclude, StringComparer.Ordinal);
-            return work.Where(w => !ex.Contains(w.Peer.PeerId) && Eligible(w, d.Skill) && !unusable.Contains((w.Peer.PeerId, d.Skill.Key)) && Fits(w, d.Skill))
+            return work.Where(w => !ex.Contains(w.Peer.PeerId) && Eligible(w, d.Skill) && !unusable.Contains((w.Peer.PeerId, d.Skill.Key)) && (!grow || w.CanGrow) && Fits(w, d.Skill, grow))
                 .OrderBy(w => Ect(w, d, o)).ThenByDescending(w => w.FreeBytes).ThenByDescending(w => w.Peer.PluggedIn).ThenBy(w => w.Peer.PeerId, StringComparer.Ordinal)
                 .FirstOrDefault();
         }
 
-        private static bool Fits(PeerWork w, HiveSkill s)
+        private static bool Fits(PeerWork w, HiveSkill s, bool grow = false)
         {
             if (s.Models.Count == 0) return true;
             if (s.FitMode is not (HiveFitMode.Sum or HiveFitMode.Turns)) return false; // a fit mode from a newer peer: not placeable here
-            if (s.FitMode == HiveFitMode.Turns) return s.Models.Max(m => m.Bytes) <= w.Budget;
+            if (s.FitMode == HiveFitMode.Turns) return !grow && s.Models.Max(m => m.Bytes) <= w.Budget;
             var missing = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).Sum(m => m.Bytes);
-            return missing <= w.FreeBytes + w.Evictable().Sum(r => r.Bytes);
+            return missing <= w.Available(grow) + w.Evictable().Sum(r => r.Bytes);
         }
 
         // Takes the skill's missing models onto the peer. For Sum, names the evictions (oldest idle first) only as far as needed.
-        private static (List<string> Missing, List<string> MayEvict) Admit(PeerWork w, HiveSkill s)
+        private static (List<string> Missing, List<string> MayEvict) Admit(PeerWork w, HiveSkill s, bool grow = false)
         {
             var missingModels = s.Models.Where(m => !w.Resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).ToList();
             var mayEvict = new List<string>();
             if (s.FitMode == HiveFitMode.Sum)
             {
-                var need = missingModels.Sum(m => m.Bytes) - w.FreeBytes;
+                var need = missingModels.Sum(m => m.Bytes) - w.Available(grow);
                 foreach (var r in w.Evictable())
                 {
                     if (need <= 0) break;
@@ -232,6 +268,16 @@ namespace SpawnDev.Hive.Planning
             // the advertised budget otherwise.
             public long Budget => Share is long s ? (Peer.SupportsSetBudget ? s : Math.Min(s, Peer.BudgetBytes)) : Peer.BudgetBytes;
             public long FreeBytes => Budget - Resident.Values.Sum(r => r.Bytes);
+            // The hosts sharing this peer's device (finding F), and the device's total; null / 0 when it is its own device.
+            public List<PeerWork>? DeviceGroup { get; set; }
+            public long DeviceTotal { get; set; }
+            // The device memory no host on it holds or has been planned to load.
+            public long DeviceRest => DeviceGroup == null ? long.MaxValue : Math.Max(0, DeviceTotal - DeviceGroup.Sum(h => h.Resident.Values.Sum(r => r.Bytes)));
+            // A host whose share can grow past an equal part: on a shared device and able to apply SetBudget.
+            public bool CanGrow => DeviceGroup != null && Peer.SupportsSetBudget;
+            // What a load may use here: the free part of the share (never more than the device has left once other hosts grew), or,
+            // for a grow placement, all of the device's unclaimed memory.
+            public long Available(bool grow) => grow ? DeviceRest : Math.Min(FreeBytes, DeviceRest);
             // Models of Turns skills this plan placed here, with their bytes (finding G).
             public Dictionary<string, long> TurnsBytes { get; } = new(StringComparer.Ordinal);
 
