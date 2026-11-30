@@ -439,6 +439,13 @@ Input: members (role, online), adverts, telemetry, demand and the current placem
 - **G. Turns residency is "loaded on the last turn".** When the Turns skills placed on one peer do not all fit together, their models get a load penalty in the estimated completion time instead of counting as resident. Hosts advertise only what their runtime keeps across the next slice (Lore, from ML 5.8.48's ModelStats).
 - **Transfer cost belongs in the ROUTER, not the planner** (Lore's question, answered 2026-11-30). The placement is shared by every member and cannot know the requester or its links. So `PickAsync(..., transferBytes)` will score each placed peer as completion time plus transferBytes over this node's measured throughput to it, with self at 0. Until then SpawnGen folds transfer into its own offload decision.
 
+**Shipped 2026-11-30:**
+- Swarm 0.2.5: `CanonicalWriter`/`CanonicalReader.Extensions`, `BytesSlice`, `SwarmSession.ReserveRange`.
+- Hive 0.2.0: wire version 2, items a-e below. This is the whole-hive upgrade, together with SpawnDev.AI's 0x100 and SpawnGen's 0x200 changes.
+- Hive 0.2.1: F (device id and total as advert extensions; the planner splits each shared device; SetBudget to hosts listing `set-budget`) and G (Turns swap penalty).
+- All of it red-checked. The live SetBudget test caught a re-send race: an ack beat the host's next advert. The coordinator now applies the new budget on the Ready ack.
+- Remaining: transfer cost in the router (`PickAsync(..., transferBytes)`).
+
 **Wire compatibility, needed before F (Seven, 2026-11-30, with Data's additions d and e).** Hive 0.1.x has NONE: an unknown directive kind throws `CanonicalFormatException` in the handler, a throwing handler closes the Swarm session, and so does an unregistered message type. So any new kind, field or type drops sessions in a mixed-version hive. Hive 0.2.0 makes the change once, while there are only two consumers (the whole hive upgrades together):
   - (a) Every Hive message ends with an extension list of (tag, bytes). Unknown tags are skipped. Hive messages are session-authenticated, not signed.
   - (b) An unknown directive kind is answered `Refused("unsupported")`, never thrown.
