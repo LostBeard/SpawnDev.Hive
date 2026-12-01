@@ -98,7 +98,15 @@ namespace SpawnDev.Hive.Wire
     /// <param name="Term">The lease term.</param>
     /// <param name="PlanSeq">The plan within the term.</param>
     /// <param name="Placement">Skill key to peer ids, best first.</param>
-    public sealed record HivePlacementMessage(ulong Term, ulong PlanSeq, IReadOnlyDictionary<string, IReadOnlyList<string>> Placement);
+    public sealed record HivePlacementMessage(ulong Term, ulong PlanSeq, IReadOnlyDictionary<string, IReadOnlyList<string>> Placement)
+    {
+        /// <summary>
+        /// The stale (peer, skill) reports this placement was PLANNED with (0.2.7, wire extension 1; null from an older coordinator).
+        /// A router clears its stale mark for a pair only when a placement echoes it, so a placement planned before the coordinator saw
+        /// the report (and broadcast after it) cannot send the request straight back to the refusing peer.
+        /// </summary>
+        public IReadOnlyList<HiveStalePair>? StaleSeen { get; init; }
+    }
 
     /// <summary>Encodes and decodes the Hive core messages in Swarm's canonical form, each with its own domain tag.</summary>
     public static class HiveWire
@@ -274,7 +282,7 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HivePlacementMessage p) => new CanonicalWriter().Tag(PlacementTag)
             .U64(p.Term).U64(p.PlanSeq)
             .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
-            .Extensions(null)
+            .Extensions(p.StaleSeen == null ? null : new[] { new CanonicalExtension(1, new CanonicalWriter().List(p.StaleSeen, (w, s) => w.String(s.PeerId).String(s.SkillKey)).ToArray()) })
             .ToArray();
 
         /// <summary>Decodes a placement.</summary>
@@ -283,12 +291,19 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, PlacementTag);
             var term = r.U64(); var seq = r.U64();
             var entries = r.List(r2 => (Key: r2.String(), Peers: (IReadOnlyList<string>)r2.List(r3 => r3.String())));
-            r.Extensions();
+            List<HiveStalePair>? staleSeen = null;
+            foreach (var e in r.Extensions())
+            {
+                if (e.Tag != 1) continue;
+                var er = new CanonicalReader(e.Value);
+                staleSeen = er.List(x => new HiveStalePair(x.String(), x.String()));
+                er.End();
+            }
             r.End();
             var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (k, v) in entries)
                 if (!map.TryAdd(k, v)) throw new CanonicalFormatException($"Skill '{k}' appears twice in a placement.");
-            return new HivePlacementMessage(term, seq, map);
+            return new HivePlacementMessage(term, seq, map) { StaleSeen = staleSeen };
         }
 
         /// <summary>Encodes an advert request.</summary>

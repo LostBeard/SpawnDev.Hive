@@ -60,6 +60,13 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
             var placement = HiveWire.DecodePlacement(HiveWire.Encode(new HivePlacementMessage(4, 2, new Dictionary<string, IReadOnlyList<string>> { ["b"] = new[] { "p2", "p1" }, ["a"] = new[] { "p3" } })));
             Expect(placement.Term == 4 && placement.PlanSeq == 2 && placement.Placement["b"].SequenceEqual(new[] { "p2", "p1" }) && placement.Placement["a"].SequenceEqual(new[] { "p3" }), "placement (peer order kept)");
+            Expect(placement.StaleSeen == null, "a placement without StaleSeen decoded one (it must stay null: an older coordinator)");
+            // 0.2.7: the stale reports a placement was planned with (extension 1); an empty list is not the same as none.
+            var echo = new HivePlacementMessage(5, 3, new Dictionary<string, IReadOnlyList<string>> { ["a"] = new[] { "p1" } }) { StaleSeen = new[] { new HiveStalePair("p2", "a") } };
+            var echo2 = HiveWire.DecodePlacement(HiveWire.Encode(echo));
+            Expect(echo2.StaleSeen != null && echo2.StaleSeen.SequenceEqual(echo.StaleSeen!), "StaleSeen did not round-trip");
+            var empty = HiveWire.DecodePlacement(HiveWire.Encode(echo with { StaleSeen = Array.Empty<HiveStalePair>() }));
+            Expect(empty.StaleSeen != null && empty.StaleSeen.Count == 0, "an empty StaleSeen decoded as absent");
 
             Expect(HiveWire.DecodeAdvertRequest(HiveWire.EncodeAdvertRequest(11)) == 11, "advert request");
         }
@@ -96,6 +103,16 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         {
             HivePlacementMessage P(ulong term, ulong seq) => new(term, seq, new Dictionary<string, IReadOnlyList<string>>());
             Expect(HiveNode.SupersedesPlacement(null, null, P(1, 1), "a"), "the first placement");
+
+            // 0.2.7, the router's stale mark (Data's M2 race: a placement planned BEFORE the coordinator saw the report, broadcast after
+            // it, cleared the mark and sent the request back to the refusing peer). A newer placement clears the mark only when it
+            // echoes the report, or when it comes from an older coordinator (no StaleSeen), or once the mark is older than RetryAfter.
+            var planned = P(1, 7) with { StaleSeen = Array.Empty<HiveStalePair>() };
+            Expect(!HiveNode.ClearsStaleMark(planned, "b", "s", markedAt: 1000, now: 1100, retryAfterMs: 5000), "a placement planned without the report cleared the stale mark");
+            Expect(HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("b", "s") } }, "b", "s", 1000, 1100, 5000), "a placement echoing the report did not clear the mark");
+            Expect(!HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("c", "s") } }, "b", "s", 1000, 1100, 5000), "another pair's echo cleared the mark");
+            Expect(HiveNode.ClearsStaleMark(P(1, 7), "b", "s", 1000, 1100, 5000), "a placement from an older coordinator (no StaleSeen) must clear marks as before");
+            Expect(HiveNode.ClearsStaleMark(planned, "b", "s", 1000, 7000, 5000), "a mark older than RetryAfter was kept");
             Expect(HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 6), "a"), "same coordinator, higher sequence");
             Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 5), "a"), "same coordinator, same sequence (a repeat)");
             Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 4), "a"), "same coordinator, lower sequence (reordered)");

@@ -278,6 +278,14 @@ namespace SpawnDev.Hive
         private string? _placementFrom;
 
         /// <summary>
+        /// Whether a newer placement clears a router's stale mark for (peer, skill) (pure, for tests): only when it echoes that report
+        /// (<see cref="HivePlacementMessage.StaleSeen"/>), when it comes from a coordinator older than 0.2.7 (no StaleSeen), or when the
+        /// mark is older than RetryAfter.
+        /// </summary>
+        internal static bool ClearsStaleMark(HivePlacementMessage newer, string peer, string skill, long markedAt, long now, long retryAfterMs) =>
+            newer.StaleSeen == null || newer.StaleSeen.Contains(new HiveStalePair(peer, skill)) || now - markedAt > retryAfterMs;
+
+        /// <summary>
         /// Whether a placement from <paramref name="from"/> (already checked to be the current lease holder) replaces the one held. Within
         /// one coordinator, newer means a higher (term, plan sequence). From a DIFFERENT coordinator, a placement of the same or a higher
         /// term replaces it: two members can both coordinate in one term (each claims while alone; the lease then converges on the higher
@@ -301,7 +309,12 @@ namespace SpawnDev.Hive
                 if (!SupersedesPlacement(_placement, _placementFrom, p, from)) return;
                 _placement = p;
                 _placementFrom = from;
-                foreach (var k in _stale.Keys.ToList()) _stale.Remove(k); // a newer placement supersedes local staleness marks
+                // A newer placement clears a staleness mark only once the coordinator has planned with that report (it echoes it in
+                // StaleSeen); a placement from an older coordinator (no StaleSeen) clears every mark, as before 0.2.7. A mark older than
+                // RetryAfter goes too, so a report the coordinator never saw cannot exclude a peer for good.
+                var now = Now;
+                foreach (var k in _stale.Keys.ToList())
+                    if (ClearsStaleMark(p, k.Peer, k.Skill, _stale[k], now, (long)_o.RetryAfter.TotalMilliseconds)) _stale.Remove(k);
                 signal = _placementSignal;
                 _placementSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             }
@@ -480,7 +493,7 @@ namespace SpawnDev.Hive
         private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
         // (peer, skill) pairs a router reported stale, with when: planned as NOT resident on that peer (whatever its last advert says,
         // since the advert may predate the refusal) until the peer acknowledges a Load of that skill, or RetryAfter passes.
-        private readonly Dictionary<(string Peer, string Skill), long> _staleReported = new();
+        private readonly Dictionary<(string Peer, string Skill), (long At, bool Resolved)> _staleReported = new();
         // Set when a Load is acknowledged: the next tick re-broadcasts the placement so routers see the peer at once.
         private bool _broadcastDirty;
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
@@ -507,7 +520,7 @@ namespace SpawnDev.Hive
                 _reports[from] = (d, Now);
                 if (d.Urgent) _planDirty = true;
                 foreach (var p in d.Stale)
-                    if (!_staleReported.ContainsKey((p.PeerId, p.SkillKey))) { _staleReported[(p.PeerId, p.SkillKey)] = Now; _planDirty = true; }
+                    if (!_staleReported.ContainsKey((p.PeerId, p.SkillKey))) { _staleReported[(p.PeerId, p.SkillKey)] = (Now, false); _planDirty = true; }
             }
         }
 
@@ -531,7 +544,9 @@ namespace SpawnDev.Hive
                     if (k.Kind == HiveDirectiveKind.Load)
                     {
                         _loadReceived.Remove((k.Peer, k.Skill));
-                        if (a.Status == HiveAckStatus.Ready) _staleReported.Remove((k.Peer, k.Skill));
+                        // Loaded again: planned as resident from now on, but still echoed (StaleSeen) until it expires, so a router
+                        // that has not seen the echo yet clears its mark.
+                        if (a.Status == HiveAckStatus.Ready && _staleReported.TryGetValue((k.Peer, k.Skill), out var sr)) _staleReported[(k.Peer, k.Skill)] = (sr.At, true);
                     }
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
                     if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
@@ -595,6 +610,10 @@ namespace SpawnDev.Hive
             return result;
         }
 
+        // Called under _gate: the stale reports the current plan accounts for, echoed in each placement.
+        private List<HiveStalePair> StaleSeen() => _staleReported.Keys.OrderBy(k => k.Peer, StringComparer.Ordinal).ThenBy(k => k.Skill, StringComparer.Ordinal)
+            .Select(k => new HiveStalePair(k.Peer, k.Skill)).ToList();
+
         // Re-broadcasts the current plan's routable placement (a newer plan sequence) after a Load was acknowledged.
         private async Task BroadcastRoutableAsync(ulong term, List<string> online)
         {
@@ -604,7 +623,7 @@ namespace SpawnDev.Hive
                 if (!_broadcastDirty) return;
                 _broadcastDirty = false;
                 _planSeq++;
-                bytes = HiveWire.Encode(new HivePlacementMessage(term, _planSeq, Routable(_currentPlacement)));
+                bytes = HiveWire.Encode(new HivePlacementMessage(term, _planSeq, Routable(_currentPlacement)) { StaleSeen = StaleSeen() });
             }
             foreach (var p in online) await SendToAsync(p, HiveWireTypes.Placement, bytes);
         }
@@ -623,7 +642,7 @@ namespace SpawnDev.Hive
                 var cutoff = now - (long)_o.DemandWindow.TotalMilliseconds;
                 foreach (var k in _reports.Where(r => r.Value.At < cutoff || !online.Contains(r.Key)).Select(r => r.Key).ToList()) _reports.Remove(k);
 
-                foreach (var k in _staleReported.Where(s => now - s.Value > (long)_o.RetryAfter.TotalMilliseconds || !online.Contains(s.Key.Peer)).Select(s => s.Key).ToList()) _staleReported.Remove(k);
+                foreach (var k in _staleReported.Where(s => now - s.Value.At > (long)_o.RetryAfter.TotalMilliseconds || !online.Contains(s.Key.Peer)).Select(s => s.Key).ToList()) _staleReported.Remove(k);
                 var modelsOf = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.First().Skill.Models.Select(m => m.Key).ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
                 var peers = new List<HivePeerState>();
@@ -631,7 +650,7 @@ namespace SpawnDev.Hive
                 {
                     if (!_adverts.TryGetValue(id, out var a)) continue; // no advert yet: not planned on
                     var resident = a.Resident;
-                    var staleModels = _staleReported.Keys.Where(k => k.Peer == id).SelectMany(k => modelsOf.TryGetValue(k.Skill, out var ms) ? ms : new HashSet<string> { k.Skill }).ToHashSet(StringComparer.Ordinal);
+                    var staleModels = _staleReported.Where(s => s.Key.Peer == id && !s.Value.Resolved).Select(s => s.Key).SelectMany(k => modelsOf.TryGetValue(k.Skill, out var ms) ? ms : new HashSet<string> { k.Skill }).ToHashSet(StringComparer.Ordinal);
                     if (staleModels.Count > 0) resident = resident.Where(r => !staleModels.Contains(r.Key)).ToList();
                     peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn,
                         a.DeviceId, a.DeviceTotalBytes, a.Features?.Contains(SetBudgetFeature) == true));
@@ -657,7 +676,7 @@ namespace SpawnDev.Hive
                 _retiring = result.Retiring;
                 LastPlan = result;
                 _broadcastDirty = false;
-                placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement));
+                placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement)) { StaleSeen = StaleSeen() };
             }
             foreach (var (peer, msg) in sends) await SendToAsync(peer, HiveWireTypes.Directive, HiveWire.Encode(msg));
             var bytes = HiveWire.Encode(placement);

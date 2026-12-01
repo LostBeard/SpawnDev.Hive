@@ -14,6 +14,13 @@ Additive; wire-compatible with 0.2.x (a new extension older members skip).
   - Test `Node_StaleReport_ReplansAsNotResident_SecondSendServed` (B unloads behind the coordinator's back with its advert frozen
     at "resident": served on the second send), red-checked twice (coordinator ignores the pairs; router does not send them: 8
     refusals), plus the wire round trip (red when the extension is dropped).
+  - **The router keeps its stale mark until the coordinator has planned with the report.** The first 0.2.7 release gate failed
+    once (2 refusals): a placement planned BEFORE the coordinator saw the report, broadcast after it, cleared the router's mark
+    ("any newer placement supersedes local marks") and sent the request back. Each placement now echoes the stale reports it was
+    planned with (`HivePlacementMessage.StaleSeen`, extension 1); a router clears a mark only when echoed, when the placement comes
+    from an older coordinator (no StaleSeen), or after RetryAfter. Measured standalone: the old rule failed 1 of 20 runs. Test
+    `Node_PlacementOrdering_AcrossCoordinators` checks the rule (`HiveNode.ClearsStaleMark`) directly, deterministic, red with
+    the old rule.
 
 ## 0.2.6 (2026-11-30)
 
