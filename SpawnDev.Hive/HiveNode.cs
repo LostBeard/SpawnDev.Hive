@@ -458,7 +458,9 @@ namespace SpawnDev.Hive
                     if (d.Picks.Count > 0) list.Add(new HiveSkillDemand(d.Skill, d.Picks.Count / window, d.Seconds));
                 }
             }
-            return new HiveDemandReport(list, urgent);
+            List<HiveStalePair> stale;
+            lock (_gate) stale = _stale.Keys.OrderBy(k => k.Peer, StringComparer.Ordinal).ThenBy(k => k.Skill, StringComparer.Ordinal).Select(k => new HiveStalePair(k.Peer, k.Skill)).ToList();
+            return new HiveDemandReport(list, urgent) { Stale = stale };
         }
 
         // ---------------------------------------------------------------- coordinator
@@ -476,6 +478,9 @@ namespace SpawnDev.Hive
         // (peer, skill) pairs whose pending Load the peer has acknowledged receiving (a Progress ack). A placed pair with a pending Load
         // NOT in this set is left out of the broadcast placement until it is.
         private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
+        // (peer, skill) pairs a router reported stale, with when: planned as NOT resident on that peer (whatever its last advert says,
+        // since the advert may predate the refusal) until the peer acknowledges a Load of that skill, or RetryAfter passes.
+        private readonly Dictionary<(string Peer, string Skill), long> _staleReported = new();
         // Set when a Load is acknowledged: the next tick re-broadcasts the placement so routers see the peer at once.
         private bool _broadcastDirty;
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
@@ -501,6 +506,8 @@ namespace SpawnDev.Hive
                 if (!_coordinator.IsCoordinator) return;
                 _reports[from] = (d, Now);
                 if (d.Urgent) _planDirty = true;
+                foreach (var p in d.Stale)
+                    if (!_staleReported.ContainsKey((p.PeerId, p.SkillKey))) { _staleReported[(p.PeerId, p.SkillKey)] = Now; _planDirty = true; }
             }
         }
 
@@ -521,7 +528,11 @@ namespace SpawnDev.Hive
                 {
                     if (k.Peer != from || !v.Id.AsSpan().SequenceEqual(a.DirectiveId)) continue;
                     _pending.Remove(k);
-                    if (k.Kind == HiveDirectiveKind.Load) _loadReceived.Remove((k.Peer, k.Skill));
+                    if (k.Kind == HiveDirectiveKind.Load)
+                    {
+                        _loadReceived.Remove((k.Peer, k.Skill));
+                        if (a.Status == HiveAckStatus.Ready) _staleReported.Remove((k.Peer, k.Skill));
+                    }
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
                     if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
                     // An applied SetBudget changes the host's budget now; its next advert may arrive after the next plan, which would
@@ -543,7 +554,7 @@ namespace SpawnDev.Hive
                 lock (_gate)
                 {
                     _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
-                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _broadcastDirty = false;
+                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
                     LastPlan = null;
@@ -612,11 +623,17 @@ namespace SpawnDev.Hive
                 var cutoff = now - (long)_o.DemandWindow.TotalMilliseconds;
                 foreach (var k in _reports.Where(r => r.Value.At < cutoff || !online.Contains(r.Key)).Select(r => r.Key).ToList()) _reports.Remove(k);
 
+                foreach (var k in _staleReported.Where(s => now - s.Value > (long)_o.RetryAfter.TotalMilliseconds || !online.Contains(s.Key.Peer)).Select(s => s.Key).ToList()) _staleReported.Remove(k);
+                var modelsOf = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.First().Skill.Models.Select(m => m.Key).ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
                 var peers = new List<HivePeerState>();
                 foreach (var id in online)
                 {
                     if (!_adverts.TryGetValue(id, out var a)) continue; // no advert yet: not planned on
-                    peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, a.Resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn,
+                    var resident = a.Resident;
+                    var staleModels = _staleReported.Keys.Where(k => k.Peer == id).SelectMany(k => modelsOf.TryGetValue(k.Skill, out var ms) ? ms : new HashSet<string> { k.Skill }).ToHashSet(StringComparer.Ordinal);
+                    if (staleModels.Count > 0) resident = resident.Where(r => !staleModels.Contains(r.Key)).ToList();
+                    peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn,
                         a.DeviceId, a.DeviceTotalBytes, a.Features?.Contains(SetBudgetFeature) == true));
                     foreach (var f in a.FailedSkills) _unusable[(id, f)] = Math.Max(_unusable.GetValueOrDefault((id, f)), now + (long)_o.RetryAfter.TotalMilliseconds);
                 }

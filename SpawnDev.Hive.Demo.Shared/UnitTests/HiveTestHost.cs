@@ -75,9 +75,21 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         private long Used => _resident.Values.Sum(m => m.Bytes);
         private void Note() { MaxUsedBytes = Math.Max(MaxUsedBytes, Used); }
 
+        private HiveHostState? _frozen;
+
+        /// <summary>Freezes what this host reports (its adverts keep showing the current state) until <see cref="Unfreeze"/>.</summary>
+        public async Task FreezeStateAsync() { _frozen = null; _frozen = await GetStateAsync(); }
+
+        /// <summary>Reports the live state again.</summary>
+        public void Unfreeze() { _frozen = null; Changed?.Invoke(); }
+
+        /// <summary>Drops a model without telling anyone (no Changed): "unloaded behind the coordinator's back".</summary>
+        public void UnloadSilently(string modelKey) { lock (_gate) _resident.Remove(modelKey); }
+
         /// <inheritdoc/>
         public Task<HiveHostState> GetStateAsync()
         {
+            if (_frozen is HiveHostState frozen) return Task.FromResult(frozen);
             lock (_gate)
                 return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
                     _resident.Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),

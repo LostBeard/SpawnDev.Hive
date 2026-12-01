@@ -40,6 +40,11 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var s = d2.Skills[0].Skill;
             Expect(s.Key == "anima-sampler" && s.FitMode == HiveFitMode.Turns && s.RequiredBackend == "opencl/RX590" && s.Models.SequenceEqual(WireSkill().Models), "demand skill");
             Expect(d2.Skills[0].RequestsPerSecond == 0.75 && d2.Skills[0].ExpectedSecondsPerRequest == 23.6 && d2.Skills[1].Skill.RequiredBackend == null, "demand numbers");
+            Expect(d2.Stale.Count == 0, "a demand report without stale pairs decoded some");
+            // 0.2.7: the (peer, skill) pairs a router found stale ride in extension 1.
+            var withStale = demand with { Stale = new[] { new HiveStalePair("peer-b", "anima-sampler"), new HiveStalePair("peer-c", "chat") } };
+            var d3 = HiveWire.DecodeDemand(HiveWire.Encode(withStale));
+            Expect(d3.Stale.SequenceEqual(withStale.Stale) && d3.Skills.Count == 2 && d3.Urgent, $"stale pairs did not round-trip: [{string.Join(",", d3.Stale)}]");
 
             foreach (var mayEvict in new IReadOnlyList<string>?[] { null, new[] { "old" } })
             {

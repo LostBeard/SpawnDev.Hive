@@ -369,6 +369,51 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// The stale re-plan race (Data, 2026-11-30, SpawnDev.AI M2 (3a)): B unloads the skill behind the coordinator's back and its
+        /// advert stays FROZEN at "resident". The request is refused once (409) and reported stale; the coordinator must then plan the
+        /// skill as not resident on B (a Load) instead of re-placing B from its stale advert, so the second send is served. Before 0.2.7
+        /// the report did not say which (peer, skill) refused, the re-plan named B again with no Load, that newer placement cleared the
+        /// router's stale mark, and the request went back to B for another refusal.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_StaleReport_ReplansAsNotResident_SecondSendServed()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var skill = new HiveSkill("s", new[] { new HiveModel("s", 1 * GBx) });
+            var g = new Gate();
+            var a = await NewGateMemberAsync("A", ka, await V(), new HiveTestHost("test", GBx / 2, Array.Empty<string>(), TimeSpan.Zero));
+            var b = await NewGateMemberAsync("B", kb, await V(), new HiveTestHost("test", 4 * GBx, new[] { "s" }, TimeSpan.FromMilliseconds(300)));
+            g.Members.Add(a); g.Members.Add(b);
+            try
+            {
+                await LinkAsync(g, a, b);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var first = await RequestAsync(g, a, skill, 50);
+                Expect(first == "B", $"the first request was served by {first}, not B");
+                await Task.Delay(1500); // B's advert now shows s resident
+                await b.Host.FreezeStateAsync();
+                b.Host.UnloadSilently("s");
+                var before = g.Log.Count(l => l.Contains("not served"));
+                var by = await RequestAsync(g, a, skill, 50);
+                var refusals = g.Log.Count(l => l.Contains("not served")) - before;
+                Expect(by == "B" && refusals == 1, $"after the silent unload: served by {by} with {refusals} refusal(s), expected B after exactly 1 (log: {string.Join(" | ", g.Log)})");
+            }
+            finally
+            {
+                b.Host.Unfreeze();
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
+        /// <summary>
         /// A requester whose host can serve a skill locally (CanServeLocally) is a router candidate even though the planner placed the
         /// skill only on A: with a large transfer it routes to itself, with none it routes to the placed peer. Without CanServeLocally it
         /// only ever routes to A.

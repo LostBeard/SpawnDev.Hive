@@ -47,7 +47,18 @@ namespace SpawnDev.Hive.Wire
     /// <summary>A router's demand report.</summary>
     /// <param name="Skills">Demand per skill over the report window.</param>
     /// <param name="Urgent">True when sent at once for an unplaced skill (Data's finding D) rather than on the periodic tick.</param>
-    public sealed record HiveDemandReport(IReadOnlyList<HiveSkillDemand> Skills, bool Urgent);
+    public sealed record HiveDemandReport(IReadOnlyList<HiveSkillDemand> Skills, bool Urgent)
+    {
+        /// <summary>
+        /// The (peer, skill) pairs this router found stale (refused "not assigned"; <see cref="HiveNode.ReportStale"/>), so the
+        /// coordinator plans that skill as NOT resident there instead of trusting the peer's last advert (Data, 2026-11-30). Wire
+        /// extension 1; a pre-0.2.7 coordinator ignores it.
+        /// </summary>
+        public IReadOnlyList<HiveStalePair> Stale { get; init; } = Array.Empty<HiveStalePair>();
+    }
+
+    /// <summary>A peer that refused a skill it was placed for.</summary>
+    public readonly record struct HiveStalePair(string PeerId, string SkillKey);
 
     /// <summary>A directive as sent to one peer (the session says which).</summary>
     /// <param name="Term">The coordinator's Swarm lease term.</param>
@@ -190,7 +201,7 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HiveDemandReport d) => new CanonicalWriter().Tag(DemandTag)
             .List(d.Skills, (w, s) => { WriteSkill(w, s.Skill); w.I64(Micro(s.RequestsPerSecond)).I64(Micro(s.ExpectedSecondsPerRequest)); })
             .Bool(d.Urgent)
-            .Extensions(null)
+            .Extensions(d.Stale.Count == 0 ? null : new[] { new CanonicalExtension(1, new CanonicalWriter().List(d.Stale, (w, p) => w.String(p.PeerId).String(p.SkillKey)).ToArray()) })
             .ToArray();
 
         /// <summary>Decodes a demand report.</summary>
@@ -198,7 +209,14 @@ namespace SpawnDev.Hive.Wire
         {
             var r = Reader(data, DemandTag);
             var d = new HiveDemandReport(r.List(r2 => new HiveSkillDemand(ReadSkill(r2), FromMicro(r2.I64()), FromMicro(r2.I64()))), r.Bool());
-            r.Extensions();
+            foreach (var e in r.Extensions())
+            {
+                if (e.Tag != 1) continue;
+                var er = new CanonicalReader(e.Value);
+                var stale = er.List(x => new HiveStalePair(x.String(), x.String()));
+                er.End();
+                d = d with { Stale = stale };
+            }
             r.End();
             return d;
         }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.7 (2026-11-30)
+
+Additive; wire-compatible with 0.2.x (a new extension older members skip).
+
+- **The stale re-plan race** (Data, SpawnDev.AI M2 (3a)/(3b), about 1 run in 5 on 0.2.6). After a refusal, the router's urgent
+  report reached the coordinator at once, but the refusing peer's fresh advert went out only on its next tick. The coordinator
+  re-planned from the STALE advert: the new placement still named that peer (no Load), the newer placement cleared the router's
+  stale mark, and the request went back for a second refusal. The report did not say which (peer, skill) refused.
+  - `HiveDemandReport.Stale`: the router's current stale (peer, skill) pairs, in every demand report (wire extension 1).
+  - The coordinator plans a reported pair's models as NOT resident on that peer until the peer acknowledges a Load of the skill
+    (Ready), or `RetryAfter` passes; it does not wait for the peer's advert, whose order against the report is not guaranteed.
+  - Test `Node_StaleReport_ReplansAsNotResident_SecondSendServed` (B unloads behind the coordinator's back with its advert frozen
+    at "resident": served on the second send), red-checked twice (coordinator ignores the pairs; router does not send them: 8
+    refusals), plus the wire round trip (red when the extension is dropped).
+
 ## 0.2.6 (2026-11-30)
 
 No API change; wire-compatible with 0.2.x. Two coordinator findings from Data's SpawnDev.AI M2 dry run on Yoda.
