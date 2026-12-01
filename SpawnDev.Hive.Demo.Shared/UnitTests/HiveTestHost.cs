@@ -83,6 +83,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         /// <summary>Reports the live state again.</summary>
         public void Unfreeze() { _frozen = null; Changed?.Invoke(); }
 
+        /// <summary>
+        /// When true, this host never lists its resident models in its state (as SpawnGen's measured residency does for a tiny model),
+        /// though it loads and serves them.
+        /// </summary>
+        public bool HideResident { get; set; }
+
         /// <summary>Drops a model without telling anyone (no Changed): "unloaded behind the coordinator's back".</summary>
         public void UnloadSilently(string modelKey) { lock (_gate) _resident.Remove(modelKey); }
 
@@ -92,7 +98,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             if (_frozen is HiveHostState frozen) return Task.FromResult(frozen);
             lock (_gate)
                 return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
-                    _resident.Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
+                    _resident.Where(_ => !HideResident).Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
                     Cached.ToList(), _queue, new Dictionary<string, double>(_measured), 1.0, true, Array.Empty<string>(),
                     DeviceId, DeviceTotalBytes, -1, SupportsSetBudget));
         }

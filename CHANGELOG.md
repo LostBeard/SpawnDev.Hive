@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.10 (2026-12-01)
+
+No API or wire change.
+
+- **Fix, regression since 0.2.6** (Lore's bisect: SpawnGen's server hive tests 4/4 on 0.2.3 to 0.2.5, 2/4 on 0.2.6 to 0.2.9:
+  "no peer is placed for skill ... within 60 s"). The coordinator placed a skill on ITSELF; its host loaded and served it but never
+  listed the model as resident (SpawnGen's measured residency skips a 1000-byte test model). Every plan saw the model missing and
+  sent the Load again (970 plans in 90 s, measured with an instrumented build), and 0.2.6's routable filter left the peer out of
+  every broadcast because each re-sent Load was unacknowledged when the placement went out. A Ready-acked Load now counts as
+  ASSIGNED: the coordinator plans the skill's models as resident on that peer and keeps it routable, until a stale report of the
+  pair, a real unload (an advert that had listed the models no longer does), the pair leaving the plan, or a new term.
+- Test `Node_HostThatNeverAdvertisesItsModel_IsLoadedOnceAndRouted` (HiveTestHost.HideResident; the coordinator hosts the skill):
+  served, and at most 2 Loads over several plans. Red without the assignment record: "no peer is placed for skill 'tiny' within
+  25 s", Lore's error. SpawnGen's ServerHiveTests on a local build of this fix: 4/4 in 19 s.
+
 ## 0.2.9 (2026-12-01)
 
 Additive. On SpawnDev.Swarm 0.2.11 (was 0.2.7).

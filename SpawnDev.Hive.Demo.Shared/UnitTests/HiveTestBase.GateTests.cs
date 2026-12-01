@@ -369,6 +369,48 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Lore's bisect (2026-12-01, SpawnGen server tests failing since 0.2.6): the coordinator places a skill on ITSELF, its host loads
+        /// and serves it but never lists the model as resident (SpawnGen's measured residency skips a 1000-byte model). Every plan saw it
+        /// not resident and sent the Load again; 0.2.6's routable filter then withheld the peer at every broadcast, so no request was
+        /// ever routed (970 plans in 90 s). A Ready-acked Load now counts as assigned: the request is served and the Load is sent once.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_HostThatNeverAdvertisesItsModel_IsLoadedOnceAndRouted()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var skill = new HiveSkill("tiny", new[] { new HiveModel("tiny", 1000) });
+            var g = new Gate();
+            // A coordinates AND hosts the only place the skill fits; B only requests.
+            var a = await NewGateMemberAsync("A", ka, await V(), new HiveTestHost("test", 4 * GBx, new[] { "tiny" }, TimeSpan.Zero) { HideResident = true });
+            var b = await NewGateMemberAsync("B", kb, await V(), new HiveTestHost("test", 500, Array.Empty<string>(), TimeSpan.Zero));
+            g.Members.Add(a); g.Members.Add(b);
+            try
+            {
+                await LinkAsync(g, a, b);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var by = DateTime.UtcNow.AddSeconds(20);
+                while (!a.Coordinator.IsCoordinator && DateTime.UtcNow < by) await Task.Delay(50);
+                Expect(a.Coordinator.IsCoordinator, "A never became coordinator");
+                var served = await RequestAsync(g, b, skill, 20);
+                Expect(served == "A", $"served by {served}, not A");
+                await Task.Delay(3000); // several plans at 1 s: the Load must not be re-sent each time
+                Expect(a.Host.Loads.Count(l => l == "tiny") <= 2, $"A was sent {a.Host.Loads.Count(l => l == "tiny")} Loads for 'tiny' (the coordinator re-loads a model its host never advertises)");
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
+        /// <summary>
         /// The stale re-plan race (Data, 2026-11-30, SpawnDev.AI M2 (3a)): B unloads the skill behind the coordinator's back and its
         /// advert stays FROZEN at "resident". The request is refused once (409) and reported stale; the coordinator must then plan the
         /// skill as not resident on B (a Load) instead of re-placing B from its stale advert, so the second send is served. Before 0.2.7

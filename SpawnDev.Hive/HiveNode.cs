@@ -503,6 +503,12 @@ namespace SpawnDev.Hive
         // (peer, skill) pairs whose pending Load the peer has acknowledged receiving (a Progress ack). A placed pair with a pending Load
         // NOT in this set is left out of the broadcast placement until it is.
         private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
+        // (peer, skill) pairs whose Load the peer acknowledged Ready: the skill is assigned there. Planned as resident (with whether the
+        // peer's advert has listed its models since), so a host that does not advertise a model it serves (SpawnGen's measured
+        // residency skips a 1000-byte test model) is not sent the same Load every plan and stays routable (Lore's bisect, 2026-12-01: 0.2.6
+        // withheld it forever). Dropped on a stale report of the pair, when an advert that HAD listed its models no longer does (a real
+        // unload), when the pair leaves the plan, and on a new term.
+        private readonly Dictionary<(string Peer, string Skill), bool> _assigned = new();
         // (peer, skill) pairs a router reported stale, with when: planned as NOT resident on that peer (whatever its last advert says,
         // since the advert may predate the refusal) until the peer acknowledges a Load of that skill, or RetryAfter passes.
         private readonly Dictionary<(string Peer, string Skill), (long At, bool Resolved, ulong ReportId)> _staleReported = new();
@@ -540,6 +546,7 @@ namespace SpawnDev.Hive
                     if (!known || (p.ReportId != 0 && p.ReportId != had.ReportId))
                     {
                         _staleReported[(p.PeerId, p.SkillKey)] = (Now, false, p.ReportId);
+                        _assigned.Remove((p.PeerId, p.SkillKey)); // the peer refused it: not assigned there after all
                         _planDirty = true;
                     }
                 }
@@ -566,6 +573,8 @@ namespace SpawnDev.Hive
                     if (k.Kind == HiveDirectiveKind.Load)
                     {
                         _loadReceived.Remove((k.Peer, k.Skill));
+                        if (a.Status == HiveAckStatus.Ready) _assigned[(k.Peer, k.Skill)] = false;
+                        else _assigned.Remove((k.Peer, k.Skill));
                         // Loaded again: planned as resident from now on, but still echoed (StaleSeen) until it expires, so a router
                         // that has not seen the echo yet clears its mark.
                         if (a.Status == HiveAckStatus.Ready && _staleReported.TryGetValue((k.Peer, k.Skill), out var sr)) _staleReported[(k.Peer, k.Skill)] = sr with { Resolved = true };
@@ -591,7 +600,7 @@ namespace SpawnDev.Hive
                 lock (_gate)
                 {
                     _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
-                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _broadcastDirty = false;
+                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _assigned.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
                     LastPlan = null;
@@ -626,7 +635,7 @@ namespace SpawnDev.Hive
             var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (skill, peers) in placement)
             {
-                var ready = peers.Where(p => !_pending.ContainsKey((p, skill, HiveDirectiveKind.Load)) || _loadReceived.Contains((p, skill))).ToList();
+                var ready = peers.Where(p => !_pending.ContainsKey((p, skill, HiveDirectiveKind.Load)) || _loadReceived.Contains((p, skill)) || _assigned.ContainsKey((p, skill))).ToList();
                 if (ready.Count > 0) result[skill] = ready;
             }
             return result;
@@ -667,6 +676,8 @@ namespace SpawnDev.Hive
                 foreach (var k in _staleReported.Where(s => now - s.Value.At > (long)_o.RetryAfter.TotalMilliseconds || !online.Contains(s.Key.Peer)).Select(s => s.Key).ToList()) _staleReported.Remove(k);
                 var modelsOf = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.First().Skill.Models.Select(m => m.Key).ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
+                var skillOf = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.First().Skill, StringComparer.Ordinal);
                 var peers = new List<HivePeerState>();
                 foreach (var id in online)
                 {
@@ -674,6 +685,17 @@ namespace SpawnDev.Hive
                     var resident = a.Resident;
                     var staleModels = _staleReported.Where(s => s.Key.Peer == id && !s.Value.Resolved).Select(s => s.Key).SelectMany(k => modelsOf.TryGetValue(k.Skill, out var ms) ? ms : new HashSet<string> { k.Skill }).ToHashSet(StringComparer.Ordinal);
                     if (staleModels.Count > 0) resident = resident.Where(r => !staleModels.Contains(r.Key)).ToList();
+                    foreach (var pair in _assigned.Keys.Where(k => k.Peer == id).ToList())
+                    {
+                        if (!skillOf.TryGetValue(pair.Skill, out var sk)) continue; // no demand for it now: the plan may retire it
+                        var listed = sk.Models.All(m => a.Resident.Any(r => r.Key == m.Key));
+                        if (listed) { _assigned[pair] = true; continue; }
+                        if (_assigned[pair]) { _assigned.Remove(pair); continue; } // listed before, gone now: unloaded
+                        // Assigned (acked Ready) but never advertised: plan it as resident, so it is not re-loaded every plan.
+                        var r2 = resident.ToList();
+                        foreach (var m in sk.Models) if (!r2.Any(r => r.Key == m.Key)) r2.Add(new HiveResidentModel(m.Key, m.Bytes, HiveModelState.Ready));
+                        resident = r2;
+                    }
                     peers.Add(new HivePeerState(id, a.Backend, a.BudgetBytes, resident, a.Cached, a.QueueDepth, a.MeasuredSecondsPerRequest, a.SpeedFactor, a.PluggedIn,
                         a.DeviceId, a.DeviceTotalBytes, a.Features?.Contains(SetBudgetFeature) == true));
                     foreach (var f in a.FailedSkills) _unusable[(id, f)] = Math.Max(_unusable.GetValueOrDefault((id, f)), now + (long)_o.RetryAfter.TotalMilliseconds);
@@ -696,6 +718,7 @@ namespace SpawnDev.Hive
                 }
                 _currentPlacement = result.Placement;
                 _retiring = result.Retiring;
+                foreach (var k in _assigned.Keys.Where(k => !(result.Placement.TryGetValue(k.Skill, out var ps) && ps.Contains(k.Peer, StringComparer.Ordinal))).ToList()) _assigned.Remove(k);
                 LastPlan = result;
                 _broadcastDirty = false;
                 placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement)) { StaleSeen = StaleSeen() };
