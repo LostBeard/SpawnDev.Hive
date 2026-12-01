@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.9 (2026-12-01)
+
+Additive. On SpawnDev.Swarm 0.2.11 (was 0.2.7).
+
+Membership pieces lifted from SpawnGen (Lore, 769538a), where they are tested in real tabs (drive-hive-leader.js,
+drive-hive-persist.js), so SpawnDev.AI's browser and other apps can reuse them. Storage policy (folder files, browser storage) stays
+in the apps; there is no relay between tabs (PLAN-Hive).
+
+- `SpawnDev.Hive.Membership.HiveMembership(DeviceKey, RootPublicKey, HiveId, Registry, TrackerUrl)` with `VerifierAsync`.
+- `HiveMember.StartAsync(crypto, membership, host, HiveMemberOptions)`: SwarmConnector + SwarmCoordinator (DefaultLeaseDuration)
+  + HiveNode; `OnSession` for the app's own attachments; `ConfigureSocket` / `RtcConfig`; `Sessions`, `Registry`, `DeviceId`,
+  `AcceptRegistryAsync`. **`KeepRegistry` now fires for every registry the member adopts that is newer than the last kept, from
+  any path** (a handshake with a member that has it, or AcceptRegistryAsync; Swarm 0.2.11's `RegistryVerifier.Accepted`), off the
+  accepting path, one at a time; failures go to `KeepRegistryFailed`. In SpawnGen it fired only for registries handed to it, so a
+  member restarted with an older registry (Lore).
+- `HiveTabLeadership(lockName)`: browser only. The Web Locks election per origin and the "move it here" handover over a
+  BroadcastChannel. `DisposeAsync` is safe to call twice (the original threw on a second call).
+- Tests: `Membership_Verifier_AcceptsItsHive_RefusesAnother`; `Member_TwoMembers_RouteAndKeepNewerRegistries` (through the
+  tracker, both lanes: B keeps registry 2 learned in the handshake, A keeps only the 3 handed to it); `TabLeadership_ElectHandOverAndTakeBack`
+  (browser: two leaderships share the origin's LockManager and BroadcastChannel). Red-checked: no handover message, handover
+  without awaiting Releasing, the old leader not queued again, KeepRegistry not wired.
+
 ## 0.2.8 (2026-12-01)
 
 Additive; wire-compatible with 0.2.x (0.2.7 members read the stale pairs as before and skip the ids).
