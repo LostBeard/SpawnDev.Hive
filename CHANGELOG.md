@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.8 (2026-12-01)
+
+Additive; wire-compatible with 0.2.x (0.2.7 members read the stale pairs as before and skip the ids).
+
+- **A new refusal of a pair reported before was ignored** (Data, SpawnDev.AI M2 (3b): 6 of 8 runs on 0.2.7). (3b) refused the SAME
+  (peer, skill) that (3a) had reported a second earlier. That report was resolved (the peer had acked the Load) but kept, and
+  echoed, until RetryAfter; the coordinator skipped the new report because the pair was known, so it re-planned the peer as resident,
+  and the old echo cleared the router's NEW mark: the request went back for another refusal (or, with the echo fixed, waited for the
+  old report to expire).
+  - `HiveStalePair.ReportId`: every refusal is a new report with a random id (wire extension 2, one u64 per pair, beside
+    extension 1's pairs). A report with a new id re-opens a known pair, resolved or not. A router clears its mark only when a
+    placement echoes THAT report id (an echo without ids, from a 0.2.7 coordinator, answers by pair as before).
+  - Tests: `Node_StaleReport_ReplansAsNotResident_SecondSendServed` now unloads the same pair a second time within RetryAfter and
+    requires 1 refusal and under 3 s (red without the re-open: 5.5 to 5.9 s, waiting for the old report to expire); the clearing
+    rule with ids, tested directly (red when matched by pair only); wire round trips, including a 0.2.7 report decoding with id 0.
+
 ## 0.2.7 (2026-11-30)
 
 Additive; wire-compatible with 0.2.x (a new extension older members skip).

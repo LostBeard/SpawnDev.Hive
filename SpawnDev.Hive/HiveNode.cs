@@ -282,8 +282,18 @@ namespace SpawnDev.Hive
         /// (<see cref="HivePlacementMessage.StaleSeen"/>), when it comes from a coordinator older than 0.2.7 (no StaleSeen), or when the
         /// mark is older than RetryAfter.
         /// </summary>
-        internal static bool ClearsStaleMark(HivePlacementMessage newer, string peer, string skill, long markedAt, long now, long retryAfterMs) =>
-            newer.StaleSeen == null || newer.StaleSeen.Contains(new HiveStalePair(peer, skill)) || now - markedAt > retryAfterMs;
+        internal static bool ClearsStaleMark(HivePlacementMessage newer, string peer, string skill, ulong reportId, long markedAt, long now, long retryAfterMs) =>
+            newer.StaleSeen == null || now - markedAt > retryAfterMs
+            // The echo must answer THIS report (0.2.8 ids); an echo without ids (a 0.2.7 coordinator) answers by pair, as 0.2.7 did.
+            || newer.StaleSeen.Any(s => s.PeerId == peer && s.SkillKey == skill && (s.ReportId == reportId || s.ReportId == 0));
+
+        private static ulong NewReportId()
+        {
+            Span<byte> b = stackalloc byte[8];
+            System.Security.Cryptography.RandomNumberGenerator.Fill(b);
+            var id = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(b);
+            return id == 0 ? 1 : id;
+        }
 
         /// <summary>
         /// Whether a placement from <paramref name="from"/> (already checked to be the current lease holder) replaces the one held. Within
@@ -313,8 +323,8 @@ namespace SpawnDev.Hive
                 // StaleSeen); a placement from an older coordinator (no StaleSeen) clears every mark, as before 0.2.7. A mark older than
                 // RetryAfter goes too, so a report the coordinator never saw cannot exclude a peer for good.
                 var now = Now;
-                foreach (var k in _stale.Keys.ToList())
-                    if (ClearsStaleMark(p, k.Peer, k.Skill, _stale[k], now, (long)_o.RetryAfter.TotalMilliseconds)) _stale.Remove(k);
+                foreach (var (k, v) in _stale.ToList())
+                    if (ClearsStaleMark(p, k.Peer, k.Skill, v.ReportId, v.At, now, (long)_o.RetryAfter.TotalMilliseconds)) _stale.Remove(k);
                 signal = _placementSignal;
                 _placementSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             }
@@ -329,7 +339,7 @@ namespace SpawnDev.Hive
         private readonly HashSet<Guid> _countedRequests = new();
         private readonly Queue<Guid> _countedOrder = new();
         private readonly Dictionary<string, int> _outstanding = new(StringComparer.Ordinal);
-        private readonly Dictionary<(string Peer, string Skill), long> _stale = new();
+        private readonly Dictionary<(string Peer, string Skill), (long At, ulong ReportId)> _stale = new();
 
         /// <summary>
         /// Chooses the peer for one request of <paramref name="skill"/>: among the placement's peers for it (minus <paramref name="exclude"/>,
@@ -397,7 +407,8 @@ namespace SpawnDev.Hive
         /// </summary>
         public void ReportStale(string peerId, string skillKey)
         {
-            lock (_gate) _stale[(peerId, skillKey)] = Now;
+            // Every refusal is a new report (a new id), even for a pair reported before: the coordinator re-opens it.
+            lock (_gate) _stale[(peerId, skillKey)] = (Now, NewReportId());
             Volatile.Write(ref _planDirtyRemote, true);
             if (CoordinatorId is string coord) _ = SendToAsync(coord, HiveWireTypes.Demand, HiveWire.Encode(DemandReport(urgent: true)));
         }
@@ -472,7 +483,8 @@ namespace SpawnDev.Hive
                 }
             }
             List<HiveStalePair> stale;
-            lock (_gate) stale = _stale.Keys.OrderBy(k => k.Peer, StringComparer.Ordinal).ThenBy(k => k.Skill, StringComparer.Ordinal).Select(k => new HiveStalePair(k.Peer, k.Skill)).ToList();
+            lock (_gate) stale = _stale.OrderBy(k => k.Key.Peer, StringComparer.Ordinal).ThenBy(k => k.Key.Skill, StringComparer.Ordinal)
+                .Select(k => new HiveStalePair(k.Key.Peer, k.Key.Skill, k.Value.ReportId)).ToList();
             return new HiveDemandReport(list, urgent) { Stale = stale };
         }
 
@@ -493,7 +505,7 @@ namespace SpawnDev.Hive
         private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
         // (peer, skill) pairs a router reported stale, with when: planned as NOT resident on that peer (whatever its last advert says,
         // since the advert may predate the refusal) until the peer acknowledges a Load of that skill, or RetryAfter passes.
-        private readonly Dictionary<(string Peer, string Skill), (long At, bool Resolved)> _staleReported = new();
+        private readonly Dictionary<(string Peer, string Skill), (long At, bool Resolved, ulong ReportId)> _staleReported = new();
         // Set when a Load is acknowledged: the next tick re-broadcasts the placement so routers see the peer at once.
         private bool _broadcastDirty;
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
@@ -520,7 +532,17 @@ namespace SpawnDev.Hive
                 _reports[from] = (d, Now);
                 if (d.Urgent) _planDirty = true;
                 foreach (var p in d.Stale)
-                    if (!_staleReported.ContainsKey((p.PeerId, p.SkillKey))) { _staleReported[(p.PeerId, p.SkillKey)] = (Now, false); _planDirty = true; }
+                {
+                    // New, or a NEW report (another id) of a pair already known, even one since resolved: (re-)open it (Data, 2026-12-01:
+                    // the (3b) refusal of a pair (3a) had reported a second earlier was skipped, and its old echo cleared the new mark).
+                    // A report without an id (0.2.7) is only taken when the pair is unknown, as in 0.2.7.
+                    var known = _staleReported.TryGetValue((p.PeerId, p.SkillKey), out var had);
+                    if (!known || (p.ReportId != 0 && p.ReportId != had.ReportId))
+                    {
+                        _staleReported[(p.PeerId, p.SkillKey)] = (Now, false, p.ReportId);
+                        _planDirty = true;
+                    }
+                }
             }
         }
 
@@ -546,7 +568,7 @@ namespace SpawnDev.Hive
                         _loadReceived.Remove((k.Peer, k.Skill));
                         // Loaded again: planned as resident from now on, but still echoed (StaleSeen) until it expires, so a router
                         // that has not seen the echo yet clears its mark.
-                        if (a.Status == HiveAckStatus.Ready && _staleReported.TryGetValue((k.Peer, k.Skill), out var sr)) _staleReported[(k.Peer, k.Skill)] = (sr.At, true);
+                        if (a.Status == HiveAckStatus.Ready && _staleReported.TryGetValue((k.Peer, k.Skill), out var sr)) _staleReported[(k.Peer, k.Skill)] = sr with { Resolved = true };
                     }
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
                     if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
@@ -611,8 +633,8 @@ namespace SpawnDev.Hive
         }
 
         // Called under _gate: the stale reports the current plan accounts for, echoed in each placement.
-        private List<HiveStalePair> StaleSeen() => _staleReported.Keys.OrderBy(k => k.Peer, StringComparer.Ordinal).ThenBy(k => k.Skill, StringComparer.Ordinal)
-            .Select(k => new HiveStalePair(k.Peer, k.Skill)).ToList();
+        private List<HiveStalePair> StaleSeen() => _staleReported.OrderBy(k => k.Key.Peer, StringComparer.Ordinal).ThenBy(k => k.Key.Skill, StringComparer.Ordinal)
+            .Select(k => new HiveStalePair(k.Key.Peer, k.Key.Skill, k.Value.ReportId)).ToList();
 
         // Re-broadcasts the current plan's routable placement (a newer plan sequence) after a Load was acknowledged.
         private async Task BroadcastRoutableAsync(ulong term, List<string> online)

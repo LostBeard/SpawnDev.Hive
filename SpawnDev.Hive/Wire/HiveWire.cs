@@ -57,8 +57,11 @@ namespace SpawnDev.Hive.Wire
         public IReadOnlyList<HiveStalePair> Stale { get; init; } = Array.Empty<HiveStalePair>();
     }
 
-    /// <summary>A peer that refused a skill it was placed for.</summary>
-    public readonly record struct HiveStalePair(string PeerId, string SkillKey);
+    /// <summary>
+    /// A peer that refused a skill it was placed for. <paramref name="ReportId"/> (0.2.8) names the router's report, so a new refusal of
+    /// the same pair re-opens it at the coordinator and an echo clears only the mark it answers; 0 from a 0.2.7 member (pair only).
+    /// </summary>
+    public readonly record struct HiveStalePair(string PeerId, string SkillKey, ulong ReportId = 0);
 
     /// <summary>A directive as sent to one peer (the session says which).</summary>
     /// <param name="Term">The coordinator's Swarm lease term.</param>
@@ -209,22 +212,38 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HiveDemandReport d) => new CanonicalWriter().Tag(DemandTag)
             .List(d.Skills, (w, s) => { WriteSkill(w, s.Skill); w.I64(Micro(s.RequestsPerSecond)).I64(Micro(s.ExpectedSecondsPerRequest)); })
             .Bool(d.Urgent)
-            .Extensions(d.Stale.Count == 0 ? null : new[] { new CanonicalExtension(1, new CanonicalWriter().List(d.Stale, (w, p) => w.String(p.PeerId).String(p.SkillKey)).ToArray()) })
+            .Extensions(StaleExtensions(d.Stale))
             .ToArray();
+
+        // Stale pairs ride in extension 1 as (peer, skill), exactly as 0.2.7 reads them, and their report ids in extension 2 (one u64
+        // per pair, same order), which 0.2.7 skips.
+        private static CanonicalExtension[]? StaleExtensions(IReadOnlyList<HiveStalePair>? pairs) => pairs == null || pairs.Count == 0 ? null : new[]
+        {
+            new CanonicalExtension(1, new CanonicalWriter().List(pairs, (w, p) => w.String(p.PeerId).String(p.SkillKey)).ToArray()),
+            new CanonicalExtension(2, new CanonicalWriter().List(pairs, (w, p) => w.U64(p.ReportId)).ToArray()),
+        };
+
+        // Reads extensions 1 and 2 (see StaleExtensions); null when extension 1 is absent. Ids that do not match the pairs are ignored.
+        private static List<HiveStalePair>? ReadStale(IReadOnlyList<CanonicalExtension> ext)
+        {
+            List<HiveStalePair>? pairs = null;
+            List<ulong>? ids = null;
+            foreach (var e in ext)
+            {
+                if (e.Tag == 1) { var er = new CanonicalReader(e.Value); pairs = er.List(x => new HiveStalePair(x.String(), x.String())); er.End(); }
+                else if (e.Tag == 2) { var er = new CanonicalReader(e.Value); ids = er.List(x => x.U64()); er.End(); }
+            }
+            if (pairs != null && ids != null && ids.Count == pairs.Count)
+                for (int i = 0; i < pairs.Count; i++) pairs[i] = pairs[i] with { ReportId = ids[i] };
+            return pairs;
+        }
 
         /// <summary>Decodes a demand report.</summary>
         public static HiveDemandReport DecodeDemand(ReadOnlyMemory<byte> data)
         {
             var r = Reader(data, DemandTag);
             var d = new HiveDemandReport(r.List(r2 => new HiveSkillDemand(ReadSkill(r2), FromMicro(r2.I64()), FromMicro(r2.I64()))), r.Bool());
-            foreach (var e in r.Extensions())
-            {
-                if (e.Tag != 1) continue;
-                var er = new CanonicalReader(e.Value);
-                var stale = er.List(x => new HiveStalePair(x.String(), x.String()));
-                er.End();
-                d = d with { Stale = stale };
-            }
+            if (ReadStale(r.Extensions()) is { } stale) d = d with { Stale = stale };
             r.End();
             return d;
         }
@@ -282,7 +301,7 @@ namespace SpawnDev.Hive.Wire
         public static byte[] Encode(HivePlacementMessage p) => new CanonicalWriter().Tag(PlacementTag)
             .U64(p.Term).U64(p.PlanSeq)
             .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
-            .Extensions(p.StaleSeen == null ? null : new[] { new CanonicalExtension(1, new CanonicalWriter().List(p.StaleSeen, (w, s) => w.String(s.PeerId).String(s.SkillKey)).ToArray()) })
+            .Extensions(p.StaleSeen == null ? null : StaleExtensions(p.StaleSeen) ?? new[] { new CanonicalExtension(1, new CanonicalWriter().List(Array.Empty<HiveStalePair>(), (w, s) => { }).ToArray()) })
             .ToArray();
 
         /// <summary>Decodes a placement.</summary>
@@ -291,14 +310,7 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, PlacementTag);
             var term = r.U64(); var seq = r.U64();
             var entries = r.List(r2 => (Key: r2.String(), Peers: (IReadOnlyList<string>)r2.List(r3 => r3.String())));
-            List<HiveStalePair>? staleSeen = null;
-            foreach (var e in r.Extensions())
-            {
-                if (e.Tag != 1) continue;
-                var er = new CanonicalReader(e.Value);
-                staleSeen = er.List(x => new HiveStalePair(x.String(), x.String()));
-                er.End();
-            }
+            var staleSeen = ReadStale(r.Extensions());
             r.End();
             var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (k, v) in entries)

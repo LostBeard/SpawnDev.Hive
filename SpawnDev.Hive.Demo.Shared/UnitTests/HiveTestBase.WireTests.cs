@@ -45,6 +45,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var withStale = demand with { Stale = new[] { new HiveStalePair("peer-b", "anima-sampler"), new HiveStalePair("peer-c", "chat") } };
             var d3 = HiveWire.DecodeDemand(HiveWire.Encode(withStale));
             Expect(d3.Stale.SequenceEqual(withStale.Stale) && d3.Skills.Count == 2 && d3.Urgent, $"stale pairs did not round-trip: [{string.Join(",", d3.Stale)}]");
+            // 0.2.8: report ids ride in extension 2; a 0.2.7 report (extension 1 only) decodes with id 0.
+            var withIds = demand with { Stale = new[] { new HiveStalePair("peer-b", "anima-sampler", 7), new HiveStalePair("peer-c", "chat", ulong.MaxValue) } };
+            Expect(HiveWire.DecodeDemand(HiveWire.Encode(withIds)).Stale.SequenceEqual(withIds.Stale), "stale report ids did not round-trip");
+            var v027 = new CanonicalWriter().Tag("spawndev.hive/demand/v2").List(Array.Empty<HiveSkillDemand>(), (w, x) => { }).Bool(true)
+                .Extensions(new[] { new CanonicalExtension(1, new CanonicalWriter().List(new[] { ("peer-b", "s") }, (w, x) => w.String(x.Item1).String(x.Item2)).ToArray()) }).ToArray();
+            Expect(HiveWire.DecodeDemand(v027).Stale.SequenceEqual(new[] { new HiveStalePair("peer-b", "s", 0) }), "a 0.2.7 stale report (no ids) did not decode with id 0");
 
             foreach (var mayEvict in new IReadOnlyList<string>?[] { null, new[] { "old" } })
             {
@@ -108,11 +114,15 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             // it, cleared the mark and sent the request back to the refusing peer). A newer placement clears the mark only when it
             // echoes the report, or when it comes from an older coordinator (no StaleSeen), or once the mark is older than RetryAfter.
             var planned = P(1, 7) with { StaleSeen = Array.Empty<HiveStalePair>() };
-            Expect(!HiveNode.ClearsStaleMark(planned, "b", "s", markedAt: 1000, now: 1100, retryAfterMs: 5000), "a placement planned without the report cleared the stale mark");
-            Expect(HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("b", "s") } }, "b", "s", 1000, 1100, 5000), "a placement echoing the report did not clear the mark");
-            Expect(!HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("c", "s") } }, "b", "s", 1000, 1100, 5000), "another pair's echo cleared the mark");
-            Expect(HiveNode.ClearsStaleMark(P(1, 7), "b", "s", 1000, 1100, 5000), "a placement from an older coordinator (no StaleSeen) must clear marks as before");
-            Expect(HiveNode.ClearsStaleMark(planned, "b", "s", 1000, 7000, 5000), "a mark older than RetryAfter was kept");
+            Expect(!HiveNode.ClearsStaleMark(planned, "b", "s", 42, markedAt: 1000, now: 1100, retryAfterMs: 5000), "a placement planned without the report cleared the stale mark");
+            Expect(HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("b", "s", 42) } }, "b", "s", 42, 1000, 1100, 5000), "a placement echoing the report did not clear the mark");
+            Expect(!HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("c", "s", 42) } }, "b", "s", 42, 1000, 1100, 5000), "another pair's echo cleared the mark");
+            Expect(HiveNode.ClearsStaleMark(P(1, 7), "b", "s", 42, 1000, 1100, 5000), "a placement from an older coordinator (no StaleSeen) must clear marks as before");
+            Expect(HiveNode.ClearsStaleMark(planned, "b", "s", 42, 1000, 7000, 5000), "a mark older than RetryAfter was kept");
+            // 0.2.8 (Data, 2026-12-01): the echo of an EARLIER report of the same pair (id 41, since resolved) must not clear the mark of
+            // a new refusal (id 42); an echo without ids (a 0.2.7 coordinator) still answers by pair.
+            Expect(!HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("b", "s", 41) } }, "b", "s", 42, 1000, 1100, 5000), "an older report's echo cleared a new report's mark");
+            Expect(HiveNode.ClearsStaleMark(planned with { StaleSeen = new[] { new HiveStalePair("b", "s", 0) } }, "b", "s", 42, 1000, 1100, 5000), "a 0.2.7 echo (no id) did not clear the mark by pair");
             Expect(HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 6), "a"), "same coordinator, higher sequence");
             Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 5), "a"), "same coordinator, same sequence (a repeat)");
             Expect(!HiveNode.SupersedesPlacement(P(1, 5), "a", P(1, 4), "a"), "same coordinator, lower sequence (reordered)");

@@ -373,7 +373,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         /// advert stays FROZEN at "resident". The request is refused once (409) and reported stale; the coordinator must then plan the
         /// skill as not resident on B (a Load) instead of re-placing B from its stale advert, so the second send is served. Before 0.2.7
         /// the report did not say which (peer, skill) refused, the re-plan named B again with no Load, that newer placement cleared the
-        /// router's stale mark, and the request went back to B for another refusal.
+        /// router's stale mark, and the request went back to B for another refusal. Then the same pair again, within RetryAfter (0.2.8).
         /// </summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Node_StaleReport_ReplansAsNotResident_SecondSendServed()
@@ -405,6 +405,18 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 var by = await RequestAsync(g, a, skill, 50);
                 var refusals = g.Log.Count(l => l.Contains("not served")) - before;
                 Expect(by == "B" && refusals == 1, $"after the silent unload: served by {by} with {refusals} refusal(s), expected B after exactly 1 (log: {string.Join(" | ", g.Log)})");
+
+                // Data's (3b), 2026-12-01: the SAME pair unloaded again within RetryAfter (its first report now resolved but still
+                // echoed). The new refusal must re-open it, and the old echo must not clear the new mark: again exactly 1 refusal.
+                await Task.Delay(500);
+                b.Host.UnloadSilently("s");
+                before = g.Log.Count(l => l.Contains("not served"));
+                var second = System.Diagnostics.Stopwatch.StartNew();
+                by = await RequestAsync(g, a, skill, 50);
+                refusals = g.Log.Count(l => l.Contains("not served")) - before;
+                // Without the re-open the request is not refused twice but WAITS for the old report to expire (RetryAfter, 5 s here).
+                Expect(second.Elapsed < TimeSpan.FromSeconds(3), $"the second round took {second.ElapsedMilliseconds} ms: the new report was not acted on (it waited for the old one to expire)");
+                Expect(by == "B" && refusals == 1, $"after the SECOND silent unload of the same pair: served by {by} with {refusals} refusal(s), expected B after exactly 1 (log: {string.Join(" | ", g.Log)})");
             }
             finally
             {
