@@ -144,9 +144,10 @@ namespace SpawnDev.Hive.Planning
             }
         }
 
-        // After placement: a host whose planned holdings outgrew its share (a grow placement) gets exactly those holdings as its
-        // share; the other hosts on the device keep theirs and split what is left beyond their holdings equally. When no host
-        // outgrew its share, the shares stay as AssignDeviceShares set them, so ordinary plans are unchanged.
+        // After placement: when a host's planned holdings outgrew its share (a grow placement), every host on the device gets what it
+        // will hold plus an equal part of what is left: the same rule AssignDeviceShares applies once the load is resident, so the
+        // shares do not swing back and forth while the load completes (Data, 2026-11-30: 2565 / 3847 MB on consecutive plans). When no
+        // host outgrew its share, the shares stay as AssignDeviceShares set them, so ordinary plans are unchanged.
         private static void GrowDeviceShares(List<PeerWork> work)
         {
             foreach (var hosts in work.Where(w => w.DeviceGroup != null).Select(w => w.DeviceGroup!).Distinct())
@@ -154,17 +155,9 @@ namespace SpawnDev.Hive.Planning
                 var holds = hosts.Select(w => w.Resident.Values.Sum(r => r.Bytes)).ToList();
                 if (!hosts.Where((w, i) => w.Share is long s && holds[i] > s).Any()) continue;
                 var total = hosts[0].DeviceTotal;
-                var grown = hosts.Select((w, i) => w.Share is long s && holds[i] > s).ToList();
-                var others = grown.Count(g => !g);
                 var rest = Math.Max(0, total - holds.Sum());
-                int k = 0;
                 for (int i = 0; i < hosts.Count; i++)
-                {
-                    if (grown[i] && others > 0) { hosts[i].Share = holds[i]; continue; }
-                    var n = others > 0 ? others : hosts.Count;
-                    hosts[i].Share = holds[i] + rest / n + (k < rest % n ? 1 : 0);
-                    k++;
-                }
+                    hosts[i].Share = holds[i] + rest / hosts.Count + (i < rest % hosts.Count ? 1 : 0);
             }
         }
 

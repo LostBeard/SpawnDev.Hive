@@ -251,6 +251,9 @@ namespace SpawnDev.Hive
                         if (m.Skill == null) r = new HiveHostResult(HiveAckStatus.Failed, "a Load without its skill definition");
                         else
                         {
+                            // Received: the coordinator makes this peer routable for the skill only once it knows the Load arrived, so a
+                            // request never reaches a peer that has no assignment yet (Data's M2 dry run: request +136 ms, Load +137 ms).
+                            await SendToAsync(from, HiveWireTypes.DirectiveAck, HiveWire.Encode(new HiveDirectiveAck(m.DirectiveId, HiveAckStatus.Progress, 0, "", Array.Empty<string>())));
                             long lastSent = 0;
                             var progress = new Progress<double>(p =>
                             {
@@ -470,6 +473,11 @@ namespace SpawnDev.Hive
         private readonly Dictionary<string, (HiveDemandReport Report, long At)> _reports = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Peer, string Skill), long> _unusable = new();
         private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt, long Budget)> _pending = new();
+        // (peer, skill) pairs whose pending Load the peer has acknowledged receiving (a Progress ack). A placed pair with a pending Load
+        // NOT in this set is left out of the broadcast placement until it is.
+        private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
+        // Set when a Load is acknowledged: the next tick re-broadcasts the placement so routers see the peer at once.
+        private bool _broadcastDirty;
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _retiring = new Dictionary<string, IReadOnlyList<string>>();
 
@@ -500,11 +508,20 @@ namespace SpawnDev.Hive
         {
             lock (_gate)
             {
-                if (!_coordinator.IsCoordinator || a.Status == HiveAckStatus.Progress) return;
+                if (!_coordinator.IsCoordinator) return;
+                if (a.Status == HiveAckStatus.Progress)
+                {
+                    // Any word from the peer about a pending Load means it has the directive: it may be routed to now.
+                    foreach (var (k, v) in _pending)
+                        if (k.Peer == from && k.Kind == HiveDirectiveKind.Load && v.Id.AsSpan().SequenceEqual(a.DirectiveId) && _loadReceived.Add((k.Peer, k.Skill)))
+                            _broadcastDirty = true;
+                    return;
+                }
                 foreach (var (k, v) in _pending.ToList())
                 {
                     if (k.Peer != from || !v.Id.AsSpan().SequenceEqual(a.DirectiveId)) continue;
                     _pending.Remove(k);
+                    if (k.Kind == HiveDirectiveKind.Load) _loadReceived.Remove((k.Peer, k.Skill));
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
                     if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
                     // An applied SetBudget changes the host's budget now; its next advert may arrive after the next plan, which would
@@ -526,7 +543,7 @@ namespace SpawnDev.Hive
                 lock (_gate)
                 {
                     _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
-                    _adverts.Clear(); _pending.Clear();
+                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
                     LastPlan = null;
@@ -551,6 +568,34 @@ namespace SpawnDev.Hive
                 plan = _planDirty || now >= _nextPlan;
             }
             if (plan) await PlanAsync(now, term, online);
+            else await BroadcastRoutableAsync(term, online);
+        }
+
+        // Called under _gate. The placement routers may use: a peer placed for a skill is left out while its Load for that skill has been
+        // sent but not acknowledged at all (it would answer a request "not assigned"); it is added once the peer acknowledges receipt.
+        private Dictionary<string, IReadOnlyList<string>> Routable(IReadOnlyDictionary<string, IReadOnlyList<string>> placement)
+        {
+            var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            foreach (var (skill, peers) in placement)
+            {
+                var ready = peers.Where(p => !_pending.ContainsKey((p, skill, HiveDirectiveKind.Load)) || _loadReceived.Contains((p, skill))).ToList();
+                if (ready.Count > 0) result[skill] = ready;
+            }
+            return result;
+        }
+
+        // Re-broadcasts the current plan's routable placement (a newer plan sequence) after a Load was acknowledged.
+        private async Task BroadcastRoutableAsync(ulong term, List<string> online)
+        {
+            byte[] bytes;
+            lock (_gate)
+            {
+                if (!_broadcastDirty) return;
+                _broadcastDirty = false;
+                _planSeq++;
+                bytes = HiveWire.Encode(new HivePlacementMessage(term, _planSeq, Routable(_currentPlacement)));
+            }
+            foreach (var p in online) await SendToAsync(p, HiveWireTypes.Placement, bytes);
         }
 
         private async Task PlanAsync(long now, ulong term, List<string> online)
@@ -587,14 +632,15 @@ namespace SpawnDev.Hive
                     var key = (d.PeerId, d.SkillKey, d.Kind);
                     if (_pending.ContainsKey(key)) continue; // already sent and not answered: wait
                     var id = Guid.NewGuid().ToByteArray();
+                    var loadSkill = d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null;
                     _pending[key] = (id, now, d.BudgetBytes);
-                    sends.Add((d.PeerId, new HiveDirectiveMessage(term, _planSeq, id, d.Kind, d.SkillKey, d.Models,
-                        d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null, d.MayEvict, d.BudgetBytes)));
+                    sends.Add((d.PeerId, new HiveDirectiveMessage(term, _planSeq, id, d.Kind, d.SkillKey, d.Models, loadSkill, d.MayEvict, d.BudgetBytes)));
                 }
                 _currentPlacement = result.Placement;
                 _retiring = result.Retiring;
                 LastPlan = result;
-                placement = new HivePlacementMessage(term, _planSeq, result.Placement);
+                _broadcastDirty = false;
+                placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement));
             }
             foreach (var (peer, msg) in sends) await SendToAsync(peer, HiveWireTypes.Directive, HiveWire.Encode(msg));
             var bytes = HiveWire.Encode(placement);

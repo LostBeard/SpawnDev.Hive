@@ -18,6 +18,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
     public abstract partial class HiveTestBase
     {
         private const ushort TestRequest = 0x4F0, TestReply = 0x4F1;
+        // Holds the receiving session's control-channel dispatch for the given milliseconds (messages behind it wait): makes "the
+        // directive is still on its way" deterministic in tests.
+        private const ushort TestBlock = 0x4F2;
         private static readonly TimeSpan GateLease = TimeSpan.FromSeconds(2);
 
         private sealed class GateMember
@@ -68,6 +71,11 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                     try { await s.SendAsync(TestReply, new CanonicalWriter().Bytes(id.ToByteArray()).Bool(ok).String(m.Name).ToArray()); } catch (InvalidOperationException) { }
                 });
                 return Task.CompletedTask;
+            });
+            s.Register(TestBlock, SwarmRole.Worker, async msg =>
+            {
+                var r = new CanonicalReader(msg.Payload); var ms = (int)r.U32(); r.End();
+                await Task.Delay(ms);
             });
             s.Register(TestReply, SwarmRole.Worker, msg =>
             {
@@ -301,6 +309,58 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 Expect(a.Host.BudgetBytes == 6 * GBx && b.Host.BudgetBytes == 6 * GBx, $"expected both shares at 6 GB, got A {a.Host.BudgetBytes / GBx} GB, B {b.Host.BudgetBytes / GBx} GB");
                 await Task.Delay(3000); // several more plans: the shares are now advertised, so no further SetBudget
                 Expect(a.Host.BudgetsSet.Count == 1 && b.Host.BudgetsSet.Count == 1, $"SetBudget repeated: A {a.Host.BudgetsSet.Count}, B {b.Host.BudgetsSet.Count}");
+            }
+            finally
+            {
+                foreach (var m in g.Members.Where(m => !m.Killed)) Kill(m);
+            }
+        }
+
+        /// <summary>
+        /// Placement before Load (Data, SpawnDev.AI M2 dry run, 2026-11-30): the coordinator's own router saw a new placement the moment
+        /// it was made, while the Load directive to the placed peer was still on the wire, so the request reached a peer with no
+        /// assignment and was refused. Here A is the coordinator and the only requester (its budget fits nothing), B the only host (a
+        /// 3 s load). B's control channel is held busy for 2 s first (TestBlock), so the directive is still queued when the placement
+        /// is made. A's first route to B must come AFTER B received its Load directive.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_PlacedPeer_NotRoutableBeforeItReceivesItsLoad()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            async Task<RegistryVerifier> V() { var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey); Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry"); return v; }
+            var skill = new HiveSkill("s", new[] { new HiveModel("s", 1 * GBx) });
+            var g = new Gate();
+            var a = await NewGateMemberAsync("A", ka, await V(), new HiveTestHost("test", GBx / 2, Array.Empty<string>(), TimeSpan.Zero));
+            var b = await NewGateMemberAsync("B", kb, await V(), new HiveTestHost("test", 4 * GBx, new[] { "s" }, TimeSpan.FromSeconds(3)));
+            g.Members.Add(a); g.Members.Add(b);
+            long receivedAt = 0;
+            b.Node.DirectiveReceived += m => { if (m.Kind == HiveDirectiveKind.Load) Interlocked.CompareExchange(ref receivedAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0); };
+            try
+            {
+                await LinkAsync(g, a, b);
+                foreach (var m in g.Members) { m.Coordinator.Start(); m.Node.Start(); }
+                var by = DateTime.UtcNow.AddSeconds(20);
+                while (!a.Coordinator.IsCoordinator && DateTime.UtcNow < by) await Task.Delay(50);
+                Expect(a.Coordinator.IsCoordinator, "A never became coordinator");
+                await Task.Delay(1500); // adverts in
+                // B's control channel is busy for 2 s, so the Load directive the coordinator sends next waits in B's queue: without
+                // the fix, A's router would route to B long before B has it.
+                var toB = a.Links[0].A;
+                await toB.SendAsync(TestBlock, new CanonicalWriter().U32(2000).ToArray());
+                using var route = await a.Node.PickAsync(skill, 0.1, Guid.NewGuid());
+                var routedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                Expect(route.PeerId == b.Node.SelfId, $"routed to {route.PeerId[..8]}, not B");
+                var got = Interlocked.Read(ref receivedAt);
+                Expect(got != 0 && got <= routedAt, got == 0
+                    ? "A's router routed to B before B had received any Load directive"
+                    : $"A's router routed to B {(got - routedAt) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ms before B received its Load directive");
             }
             finally
             {

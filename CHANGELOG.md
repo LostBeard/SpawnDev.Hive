@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.6 (2026-11-30)
+
+No API change; wire-compatible with 0.2.x. Two coordinator findings from Data's SpawnDev.AI M2 dry run on Yoda.
+
+- **Placement before Load (race).** The coordinator's own router saw a new placement the moment it was made, while the Load
+  directive to the placed peer was still on the wire (a request at +136 ms, the Load at +137 ms in 5 of 6 runs): the peer had no
+  assignment yet and answered 409, costing a stale report, a re-plan and a resend. Now a peer acknowledges a Load the moment it
+  arrives (a Progress ack at 0), and the coordinator leaves a placed peer out of the broadcast placement while its Load is
+  unacknowledged, re-broadcasting at once when the ack comes. A peer on 0.2.5 or older is routable after its first progress or its
+  final ack. Test `Node_PlacedPeer_NotRoutableBeforeItReceivesItsLoad` (B's control channel held 2 s so the directive is still
+  queued), red 3 of 3 without the filter, green 3 of 3.
+- **SetBudget oscillation.** 0.2.5's grow rule gave a grown host exactly its holdings (2565 MB), and the next plan, with the load
+  resident, gave it holdings plus an equal part of the rest (3847 MB): the share swung each time. A grown device now uses the same
+  rule as a resident one. Checked by the second plan in `Planner_SharedDevice_SkillLargerThanEqualShare_PlacedByGrowingShare`
+  (red with the 0.2.5 rule: a SetBudget is sent again).
+
 ## 0.2.5 (2026-11-30)
 
 No API or wire change; interoperates with 0.2.x.

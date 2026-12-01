@@ -235,6 +235,14 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 Expect(Budget(id) >= held(id), $"{id}'s budget ({Budget(id) / GB} GB) does not cover what it will hold ({held(id) / GB} GB): {Show(plan)}");
             Expect(Budget("a") + Budget("b") <= 12 * GB, $"the budgets exceed the 12 GB device: a {Budget("a")}, b {Budget("b")}: {Show(plan)}");
             Expect(plan.Directives.All(d => d.Kind != HiveDirectiveKind.Unload && (d.MayEvict == null || d.MayEvict.Count == 0)), $"nothing should be unloaded or evicted: {Show(plan)}");
+
+            // The next plan, once the load is resident and the budgets applied: the shares must not move (Data saw 2565 / 3847 MB
+            // alternate on consecutive plans, and a lowered budget can trim a host).
+            HivePeerState After(string id) => Shared(id, Budget(id), (id == "a" ? new[] { Res("small", 2 * GB) } : Array.Empty<HiveResidentModel>())
+                .Concat(id == loader ? new[] { Res("large", 6 * GB) } : Array.Empty<HiveResidentModel>()).ToArray());
+            var placed = new Dictionary<string, IReadOnlyList<string>> { ["small"] = new[] { "a" }, ["large"] = new[] { loader } };
+            var next = HivePlanner.Plan(new HiveSnapshot(new[] { After("a"), After("b") }, new[] { Want(Skill("large", 6 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.05) }, placed));
+            Expect(next.Directives.Count == 0, $"the plan after the load should change nothing (no SetBudget swing): {Show(next)}");
         }
 
         /// <summary>Finding F, a host that cannot apply SetBudget: none is sent, and the plan still stays within min(advertised, share).</summary>
