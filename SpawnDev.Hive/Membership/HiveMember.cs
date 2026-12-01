@@ -145,6 +145,17 @@ namespace SpawnDev.Hive.Membership
             remove => _connector.OnHandshakeFailed -= value;
         }
 
+        /// <summary>
+        /// Raised once when a registry this member adopts no longer lists THIS device (an owner removed or revoked it, learned
+        /// over an open session within seconds with Swarm 0.3.2's registry push). Its sessions are closed; tell the person "this
+        /// device was removed from the hive".
+        /// </summary>
+        public event Action? RemovedFromHive
+        {
+            add => _connector.RemovedFromHive += value;
+            remove => _connector.RemovedFromHive -= value;
+        }
+
 
 
         /// <summary>The root this member trusts now (it moves with an owner takeover).</summary>

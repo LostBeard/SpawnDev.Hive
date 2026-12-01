@@ -88,6 +88,39 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Swarm 0.3.2's registry push through members (Lore: "the owner removes a CONNECTED device"): A and B are connected; A adopts
+        /// a registry that no longer lists B; B learns it over the open session within seconds and raises RemovedFromHive.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Member_RemovedWhileConnected_RaisesRemovedFromHive()
+        {
+            var h = await NewMembershipHiveAsync("A", "B");
+            var r2 = (await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 2,
+                new[] { new SwarmMember(h.Keys[0].PublicKey, SwarmRole.Coordinator, 30, "A", 1) },
+                new[] { new SwarmOwner(h.Root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>())).ToWire();
+            var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            HiveMember? a = null, b = null;
+            try
+            {
+                a = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                    new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions });
+                b = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[1], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                    new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions });
+                b.RemovedFromHive += () => removed.TrySetResult();
+                var by = DateTime.UtcNow.AddSeconds(60);
+                while ((a.Sessions < 1 || b.Sessions < 1) && DateTime.UtcNow < by) await Task.Delay(200);
+                Expect(a.Sessions >= 1 && b.Sessions >= 1, "the two members did not meet within 60 s");
+                Expect(await a.AcceptRegistryAsync(r2) == RegistryDecision.Accepted, "A refused the registry without B");
+                Expect(await Task.WhenAny(removed.Task, Task.Delay(10_000)) == removed.Task, "B, still connected, was not told it was removed");
+            }
+            finally
+            {
+                if (a != null) await a.DisposeAsync();
+                if (b != null) await b.DisposeAsync();
+            }
+        }
+
+        /// <summary>
         /// HiveMemberOptions.UseTrackerTurn reaches the member's connector, and HiveMember.HandshakeFailed passes its failures
         /// through (Lore: the Studio says "this device needs an update" on LocalVersionTooOld). The test tracker offers no TURN, so
         /// the member calls OnTurnWarning (during StartAsync) and still starts. B's registry is older; A's NEWER one no longer lists B, so A refuses B's

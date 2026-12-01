@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 (2026-12-01)
+
+On SpawnDev.Swarm 0.3.2 (registry push, handshake 4; 0.3.0/0.3.1 members still connect).
+
+- Members learn a registry change (a device added, a co-owner, a revocation, a takeover) over open sessions within seconds,
+  not at their next reconnect. A revoked or removed member's sessions close.
+- `HiveMember.RemovedFromHive`: raised once when an adopted registry no longer lists this device; its sessions are closed
+  (Lore: SpawnGen shows "this device was removed from the hive"). Test `Member_RemovedWhileConnected_RaisesRemovedFromHive`
+  (both lanes).
+
 ## 0.3.1 (2026-12-01)
 
 On SpawnDev.Swarm 0.3.1 (SpawnDev.RTC 2.5.10). Wire-compatible with 0.3.0.
