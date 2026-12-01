@@ -74,6 +74,19 @@ namespace SpawnDev.Hive.Membership
 
         /// <summary>The peer connections' configuration, or null for the defaults.</summary>
         public RTCPeerConnectionConfig? RtcConfig { get; init; }
+
+        /// <summary>
+        /// Use the tracker's TURN credentials (Swarm's <see cref="SwarmConnector.UseTrackerTurn"/>): asked on this member's own announce
+        /// socket, kept fresh, and added to every new connection's ICE servers next to <see cref="RtcConfig"/>'s. A tracker that offers
+        /// none calls <see cref="OnTurnWarning"/> and the member connects without TURN.
+        /// </summary>
+        public bool UseTrackerTurn { get; init; }
+
+        /// <summary>
+        /// Called when <see cref="UseTrackerTurn"/> is set but the tracker gave no TURN credentials. An option, not an event on the
+        /// member: it happens while <see cref="HiveMember.StartAsync"/> runs, before the caller holds the member.
+        /// </summary>
+        public Action<string>? OnTurnWarning { get; init; }
     }
 
     /// <summary>
@@ -120,6 +133,19 @@ namespace SpawnDev.Hive.Membership
 
         /// <summary>Raised when <see cref="HiveMemberOptions.KeepTrustState"/> throws (the state is still held in memory).</summary>
         public event Action<Exception>? KeepTrustStateFailed;
+
+        /// <summary>
+        /// Raised when a peer the tracker introduced fails the handshake (its connection is closed). Failure
+        /// <see cref="SpawnDev.Swarm.Handshake.HandshakeFailure.LocalVersionTooOld"/> means THIS device needs an update;
+        /// <see cref="SpawnDev.Swarm.Handshake.HandshakeFailure.VersionTooOld"/> means the peer does (Lore: the Studio says so).
+        /// </summary>
+        public event Action<SpawnDev.Swarm.Handshake.SwarmHandshakeResult>? HandshakeFailed
+        {
+            add => _connector.OnHandshakeFailed += value;
+            remove => _connector.OnHandshakeFailed -= value;
+        }
+
+
 
         /// <summary>The root this member trusts now (it moves with an owner takeover).</summary>
         public byte[] PinnedRoot => _verifier.PinnedRoot;
@@ -174,6 +200,7 @@ namespace SpawnDev.Hive.Membership
             var connector = new SwarmConnector(crypto, membership.DeviceKey, verifier, membership.TrackerUrl, o.RtcConfig)
             {
                 ConfigureSocket = o.ConfigureSocket,
+                UseTrackerTurn = o.UseTrackerTurn,
                 OnSession = session =>
                 {
                     coordinator.Attach(session);
@@ -185,6 +212,7 @@ namespace SpawnDev.Hive.Membership
                     return Task.CompletedTask;
                 },
             };
+            if (o.OnTurnWarning != null) connector.TurnWarning += o.OnTurnWarning;
             member = new HiveMember(connector, coordinator, node, verifier, o.KeepRegistry, o.KeepTrustState, Convert.ToHexString(membership.DeviceKey.PublicKey).ToLowerInvariant());
             verifier.Accepted += member.OnRegistryAccepted;
             verifier.TrustStateChanged += member.OnTrustStateChanged;

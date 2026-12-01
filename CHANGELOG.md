@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 (2026-12-01)
+
+On SpawnDev.Swarm 0.3.1 (SpawnDev.RTC 2.5.10). Wire-compatible with 0.3.0.
+
+- `HiveMemberOptions.UseTrackerTurn`: the member's connector asks the tracker for TURN credentials on its own announce socket
+  and adds them to every new connection next to `RtcConfig`'s ICE servers (Swarm's `SwarmConnector.UseTrackerTurn`).
+  `HiveMemberOptions.OnTurnWarning` is called when the tracker gives none (an option, because it happens during `StartAsync`); the member then connects without TURN (Lore).
+- `HiveMember.HandshakeFailed`: a peer the tracker introduced failed the handshake. `LocalVersionTooOld` means THIS device
+  needs an update, `VersionTooOld` the peer does (Lore: the Studio says so).
+
 ## 0.3.0 (2026-12-01)
 
 On SpawnDev.Swarm 0.3.0. **BREAKING:** Swarm handshake version 3 refuses 0.2 members, so every member of a hive upgrades together.

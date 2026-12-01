@@ -88,6 +88,43 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// HiveMemberOptions.UseTrackerTurn reaches the member's connector, and HiveMember.HandshakeFailed passes its failures
+        /// through (Lore: the Studio says "this device needs an update" on LocalVersionTooOld). The test tracker offers no TURN, so
+        /// the member calls OnTurnWarning (during StartAsync) and still starts. B's registry is older; A's NEWER one no longer lists B, so A refuses B's
+        /// handshake (PeerNotEnrolled) and raises HandshakeFailed.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Member_TrackerTurnWarning_And_HandshakeFailedPassThrough()
+        {
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var a = await SwarmKey.GenerateAsync(Crypto);
+            var b = await SwarmKey.GenerateAsync(Crypto);
+            var owners = new[] { new SwarmOwner(root.PublicKey, "root", 1) };
+            var r1 = (await SwarmRegistry.CreateSignedAsync(root, hiveId, 1, new[] { new SwarmMember(a.PublicKey, SwarmRole.Coordinator, 20, "A", 1), new SwarmMember(b.PublicKey, SwarmRole.Coordinator, 10, "B", 1) }, owners, Array.Empty<SwarmRevocation>())).ToWire();
+            var r2 = (await SwarmRegistry.CreateSignedAsync(root, hiveId, 2, new[] { new SwarmMember(a.PublicKey, SwarmRole.Coordinator, 20, "A", 1) }, owners, Array.Empty<SwarmRevocation>())).ToWire();
+            var warned = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failed = new TaskCompletionSource<SpawnDev.Swarm.Handshake.SwarmHandshakeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            HiveMember? ma = null, mb = null;
+            try
+            {
+                ma = await HiveMember.StartAsync(Crypto, new HiveMembership(a, root.PublicKey, hiveId, r2, TrackerUrl), null,
+                    new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions, UseTrackerTurn = true, OnTurnWarning = w => warned.TrySetResult(w) });
+                Expect(warned.Task.IsCompleted, "OnTurnWarning was not called for a tracker that offers no TURN");
+                ma.HandshakeFailed += r => failed.TrySetResult(r);
+                mb = await HiveMember.StartAsync(Crypto, new HiveMembership(b, root.PublicKey, hiveId, r1, TrackerUrl), null,
+                    new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions });
+                Expect(await Task.WhenAny(failed.Task, Task.Delay(60_000)) == failed.Task, "HandshakeFailed was not raised for a peer the registry no longer lists");
+                Expect(failed.Task.Result.Failure == SpawnDev.Swarm.Handshake.HandshakeFailure.PeerNotEnrolled, $"HandshakeFailed carried {failed.Task.Result.Failure}, expected PeerNotEnrolled");
+            }
+            finally
+            {
+                if (ma != null) await ma.DisposeAsync();
+                if (mb != null) await mb.DisposeAsync();
+            }
+        }
+
+        /// <summary>
         /// Owner takeover through a member (Swarm 0.3.0; Lore, Data): the member keeps its trust state at start and after a takeover,
         /// a restart from the kept state follows the new root (the membership's RootPublicKey stays the original), and a conflict
         /// is surfaced, kept, and still unresolved after a restart.
