@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.11 (2026-12-01)
+
+No API or wire change. On SpawnDev.Swarm 0.2.12 (RTC 2.5.4, SpawnJS.Cryptography 2.2.1).
+
+- **Planner, shared devices:** a host with no measurement of its own for a skill now takes the measured seconds-per-request of a host
+  on the SAME DeviceId (same card) instead of the demand's default estimate. Data's hive-m2-test on 0.2.10 under load (another job
+  on Yoda): qwen3, just re-placed on P2, moved to P1 on the same card, because P2's measured (loaded) time was more than MoveFactor
+  (2x) the idle P1's optimistic default. Moving between hosts of one card cannot help. Test
+  `Planner_SharedDevice_UnmeasuredHostBorrowsTheDevicesMeasuredSpeed_NoMove`, red without the borrowing (unload from a, load on b).
+  SpawnGen ServerHiveTests on a local build: 4/4.
+
 ## 0.2.10 (2026-12-01)
 
 No API or wire change.

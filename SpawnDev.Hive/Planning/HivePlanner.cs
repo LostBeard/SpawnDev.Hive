@@ -175,6 +175,16 @@ namespace SpawnDev.Hive.Planning
         private static double SecondsPerRequest(PeerWork w, HiveSkillDemand d)
         {
             if (w.Peer.MeasuredSecondsPerRequest?.TryGetValue(d.Skill.Key, out var s) == true && s > 0) return s;
+            // No measurement of its own: a host on the SAME device (DeviceId) runs on the same hardware, so its measured time for this
+            // skill is the better estimate. Without this an idle, unmeasured host on a loaded GPU looked MoveFactor faster than the
+            // measured one beside it, and the planner moved a skill between two hosts of one card for nothing (Data's M2 on Hive 0.2.10
+            // under load, 2026-12-01: qwen3 moved P2 -> P1 right after it was re-placed on P2).
+            if (w.DeviceGroup != null)
+            {
+                var shared = w.DeviceGroup.Where(h => !ReferenceEquals(h, w))
+                    .Select(h => h.Peer.MeasuredSecondsPerRequest?.TryGetValue(d.Skill.Key, out var hs) == true && hs > 0 ? hs : 0).DefaultIfEmpty(0).Max();
+                if (shared > 0) return shared;
+            }
             return d.ExpectedSecondsPerRequest / Math.Max(0.01, w.Peer.SpeedFactor);
         }
 

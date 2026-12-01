@@ -245,6 +245,24 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(next.Directives.Count == 0, $"the plan after the load should change nothing (no SetBudget swing): {Show(next)}");
         }
 
+        /// <summary>
+        /// Two hosts on ONE device: a holds the skill and has measured it at 12 s per request (the card is loaded); b is idle and has never
+        /// run it, so its estimate is the demand's 2 s. Moving to b cannot help (same card), so the plan keeps the skill on a: b borrows
+        /// a's measured time instead of the optimistic default (Data's M2 on Hive 0.2.10 under load: qwen3 moved P2 -> P1).
+        /// </summary>
+        [TestMethod]
+        public void Planner_SharedDevice_UnmeasuredHostBorrowsTheDevicesMeasuredSpeed_NoMove()
+        {
+            HivePeerState Shared(string id, IReadOnlyList<HiveResidentModel> resident, Dictionary<string, double>? measured) =>
+                new(id, "cuda", 6 * GB, resident, new[] { "s" }, 1, measured, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
+            var a = Shared("a", new[] { Res("s", 2 * GB) }, new Dictionary<string, double> { ["s"] = 12 });
+            var b = Shared("b", Array.Empty<HiveResidentModel>(), null);
+            var current = new Dictionary<string, IReadOnlyList<string>> { ["s"] = new[] { "a" } };
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, b }, new[] { new HiveSkillDemand(Skill("s", 2 * GB), 0.05, 2) }, current));
+            Expect(On(plan, "s").SequenceEqual(new[] { "a" }), $"the skill moved off a to a host on the same device: {Show(plan)}");
+            Expect(plan.Directives.All(d => d.Kind != HiveDirectiveKind.Load), $"a Load was sent though nothing should move: {Show(plan)}");
+        }
+
         /// <summary>Finding F, a host that cannot apply SetBudget: none is sent, and the plan still stays within min(advertised, share).</summary>
         [TestMethod]
         public void Planner_SharedDevice_NoSetBudgetWhenUnsupported()
