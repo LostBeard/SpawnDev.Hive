@@ -14,9 +14,26 @@ namespace SpawnDev.Hive.Membership
     /// </summary>
     public sealed record HiveMembership(SwarmKey DeviceKey, byte[] RootPublicKey, byte[] HiveId, byte[] Registry, string TrackerUrl)
     {
-        /// <summary>A verifier pinned to the hive's root, holding this registry; throws when the registry does not verify.</summary>
+        /// <summary>
+        /// The device's kept trust state (<see cref="HiveMemberOptions.KeepTrustState"/>, Swarm's <see cref="RegistryVerifier.ExportTrustState"/>),
+        /// or null. When set, the verifier is restored from it, so the pin follows an owner takeover, superseded and refused keys stay
+        /// refused, and an unresolved conflict stays unresolved. <see cref="RootPublicKey"/> stays the hive's original root.
+        /// </summary>
+        public byte[]? TrustState { get; init; }
+
+        /// <summary>
+        /// A verifier for this membership: restored from <see cref="TrustState"/> when there is one (then offered <see cref="Registry"/>,
+        /// which may be newer), else pinned to <see cref="RootPublicKey"/> holding <see cref="Registry"/>. Throws when the registry does not verify.
+        /// </summary>
         public async Task<RegistryVerifier> VerifierAsync(IPortableCrypto crypto)
         {
+            if (TrustState is { Length: > 0 })
+            {
+                var restored = await RegistryVerifier.RestoreAsync(crypto, HiveId, TrustState, RootPublicKey); // the chain must start at the pinned original root
+                if (Registry.Length > 0) await restored.AcceptAsync(Registry); // NotNewer when the trust state already holds it
+                if (restored.Current == null) throw new InvalidOperationException("The trust state holds no verified registry.");
+                return restored;
+            }
             var v = new RegistryVerifier(crypto, HiveId, RootPublicKey);
             var decision = await v.AcceptAsync(Registry);
             if (decision != RegistryDecision.Accepted) throw new InvalidOperationException($"The hive registry was refused ({decision}).");
@@ -41,6 +58,14 @@ namespace SpawnDev.Hive.Membership
         /// </summary>
         public Func<byte[], Task>? KeepRegistry { get; init; }
 
+        /// <summary>
+        /// Where the device's trust state is kept for the next start (one blob with its own format byte; put it in
+        /// <see cref="HiveMembership.TrustState"/> next time), or null. Called once at start and after every change: a registry, a
+        /// root rotation (an owner takeover), a conflict or its resolution. Runs off the accepting path, one call at a time, always
+        /// with the latest state; a failure is reported through <see cref="HiveMember.KeepTrustStateFailed"/>.
+        /// </summary>
+        public Func<byte[], Task>? KeepTrustState { get; init; }
+
         /// <summary>Called for each authenticated session before it starts, after Swarm and Hive attached (an app attaches its own types here).</summary>
         public Action<SwarmSession>? OnSession { get; init; }
 
@@ -62,13 +87,16 @@ namespace SpawnDev.Hive.Membership
         private readonly SwarmConnector _connector;
         private readonly RegistryVerifier _verifier;
         private readonly Func<byte[], Task>? _keep;
+        private readonly Func<byte[], Task>? _keepTrust;
         private readonly SemaphoreSlim _keepGate = new(1, 1);
+        private readonly SemaphoreSlim _keepTrustGate = new(1, 1);
+        private int _trustDirty;
         private readonly HashSet<SwarmSession> _sessions = new();
         private ulong _keptSeq;
 
-        private HiveMember(SwarmConnector connector, SwarmCoordinator coordinator, HiveNode node, RegistryVerifier verifier, Func<byte[], Task>? keep, string deviceId)
+        private HiveMember(SwarmConnector connector, SwarmCoordinator coordinator, HiveNode node, RegistryVerifier verifier, Func<byte[], Task>? keep, Func<byte[], Task>? keepTrust, string deviceId)
         {
-            _connector = connector; Coordinator = coordinator; Node = node; _verifier = verifier; _keep = keep; DeviceId = deviceId;
+            _connector = connector; Coordinator = coordinator; Node = node; _verifier = verifier; _keep = keep; _keepTrust = keepTrust; DeviceId = deviceId;
             _keptSeq = verifier.Current?.Seq ?? 0;
         }
 
@@ -89,6 +117,51 @@ namespace SpawnDev.Hive.Membership
 
         /// <summary>Raised when <see cref="HiveMemberOptions.KeepRegistry"/> throws (the registry is still adopted in memory).</summary>
         public event Action<Exception>? KeepRegistryFailed;
+
+        /// <summary>Raised when <see cref="HiveMemberOptions.KeepTrustState"/> throws (the state is still held in memory).</summary>
+        public event Action<Exception>? KeepTrustStateFailed;
+
+        /// <summary>The root this member trusts now (it moves with an owner takeover).</summary>
+        public byte[] PinnedRoot => _verifier.PinnedRoot;
+
+        /// <summary>The unresolved owner-takeover conflict, or null. While set, the member accepts no registry or rotation.</summary>
+        public RotationConflict? Conflict => _verifier.Conflict;
+
+        /// <summary>
+        /// Two valid takeovers out of the same root reached this member (a stolen root key, or two owners taking over at once). Show
+        /// both contenders' <see cref="RootRotation.ComparisonCode"/>s and let the person choose (<see cref="ResolveConflictAsync"/>).
+        /// </summary>
+        public event Action<RotationConflict>? RotationConflicted
+        {
+            add => _verifier.RotationConflicted += value;
+            remove => _verifier.RotationConflicted -= value;
+        }
+
+        /// <summary>A conflict was resolved on this member: the conflict and the chosen rotation.</summary>
+        public event Action<RotationConflict, RootRotation>? ConflictResolved
+        {
+            add => _verifier.ConflictResolved += value;
+            remove => _verifier.ConflictResolved -= value;
+        }
+
+        /// <summary>The root moved (an owner takeover, or a rotation by the root).</summary>
+        public event Action<RootRotation>? RootRotated
+        {
+            add => _verifier.RootRotated += value;
+            remove => _verifier.RootRotated -= value;
+        }
+
+        /// <summary>
+        /// A root rotation handed to this member directly: the co-owner device applying its own takeover
+        /// (<see cref="RootRotation.CreateTakeoverAsync"/>) before signing the next registry as root. Kept like any change.
+        /// </summary>
+        public Task<RegistryDecision> AcceptRootRotationAsync(byte[] rotation) => _verifier.AcceptRootRotationAsync(rotation);
+
+        /// <summary>Settles the conflict on THIS member, only after the person chose (<see cref="RegistryVerifier.ResolveConflictAsync"/>).</summary>
+        public Task ResolveConflictAsync(RootRotation chosen) => _verifier.ResolveConflictAsync(chosen);
+
+        /// <summary>This member's trust state now (what <see cref="HiveMemberOptions.KeepTrustState"/> receives).</summary>
+        public byte[] ExportTrustState() => _verifier.ExportTrustState();
 
         /// <summary>Starts a membership: verifies the registry, then joins the coordination, the Hive node and the tracker.</summary>
         public static async Task<HiveMember> StartAsync(IPortableCrypto crypto, HiveMembership membership, IHiveSkillHost? host, HiveMemberOptions? options = null)
@@ -112,8 +185,10 @@ namespace SpawnDev.Hive.Membership
                     return Task.CompletedTask;
                 },
             };
-            member = new HiveMember(connector, coordinator, node, verifier, o.KeepRegistry, Convert.ToHexString(membership.DeviceKey.PublicKey).ToLowerInvariant());
+            member = new HiveMember(connector, coordinator, node, verifier, o.KeepRegistry, o.KeepTrustState, Convert.ToHexString(membership.DeviceKey.PublicKey).ToLowerInvariant());
             verifier.Accepted += member.OnRegistryAccepted;
+            verifier.TrustStateChanged += member.OnTrustStateChanged;
+            member.OnTrustStateChanged(); // keep the starting state once (a membership kept before trust states existed gets one)
             coordinator.Start();
             node.Start();
             await connector.StartAsync();
@@ -146,10 +221,30 @@ namespace SpawnDev.Hive.Membership
             });
         }
 
+        // RegistryVerifier.TrustStateChanged: like OnRegistryAccepted, off the accepting path and one at a time. Changes that arrive
+        // while a keep runs collapse into one more keep, which exports the state as it is THEN (always the latest).
+        private void OnTrustStateChanged()
+        {
+            if (_keepTrust == null) return;
+            if (Interlocked.Exchange(ref _trustDirty, 1) == 1) return; // a keep is already queued; it will export the latest
+            _ = Task.Run(async () =>
+            {
+                await _keepTrustGate.WaitAsync();
+                try
+                {
+                    Interlocked.Exchange(ref _trustDirty, 0);
+                    await _keepTrust(_verifier.ExportTrustState());
+                }
+                catch (Exception ex) { KeepTrustStateFailed?.Invoke(ex); }
+                finally { _keepTrustGate.Release(); }
+            });
+        }
+
         /// <inheritdoc/>
         public async ValueTask DisposeAsync()
         {
             _verifier.Accepted -= OnRegistryAccepted;
+            _verifier.TrustStateChanged -= OnTrustStateChanged;
             Node.Dispose();
             Coordinator.Dispose();
             await _connector.DisposeAsync();

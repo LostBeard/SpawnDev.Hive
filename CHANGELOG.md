@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (2026-12-01)
+
+On SpawnDev.Swarm 0.3.0. **BREAKING:** Swarm handshake version 3 refuses 0.2 members, so every member of a hive upgrades together.
+
+Owner takeover (co-owner recovery) through a member (Swarm PLAN "Owner takeover"; Lore, Data):
+- `HiveMembership.TrustState`: the device's kept trust state. When set, `VerifierAsync` restores from it (re-verified, with the
+  chain checked to start at `RootPublicKey`), so the pin follows a takeover and an unresolved conflict stays unresolved; the
+  membership's `Registry` is then offered on top (it may be newer).
+- `HiveMemberOptions.KeepTrustState`: called once at start and after every change (a registry, a rotation, a conflict or its
+  resolution), off the accepting path, one at a time, always with the latest state; failures raise `KeepTrustStateFailed`.
+- `HiveMember`: `PinnedRoot`, `Conflict`, `RotationConflicted`, `ConflictResolved`, `RootRotated`, `AcceptRootRotationAsync`
+  (the co-owner device applying its own takeover), `ResolveConflictAsync` (only after the person chose), `ExportTrustState`.
+- Test `Member_Takeover_KeepsTrustState_RestartFollowsPin_ConflictKept` (both lanes): kept at start and after the takeover; a
+  restart from it follows the new root and takes its registry; a rival is surfaced, kept, still conflicted after a restart, and
+  resolved on the member. Red-checked: restore ignoring the trust state, no keep on change, no keep at start.
+
 ## 0.2.11 (2026-12-01)
 
 No API or wire change. On SpawnDev.Swarm 0.2.12 (RTC 2.5.4, SpawnJS.Cryptography 2.2.1).

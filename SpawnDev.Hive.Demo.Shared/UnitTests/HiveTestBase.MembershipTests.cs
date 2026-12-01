@@ -88,6 +88,78 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Owner takeover through a member (Swarm 0.3.0; Lore, Data): the member keeps its trust state at start and after a takeover,
+        /// a restart from the kept state follows the new root (the membership's RootPublicKey stays the original), and a conflict
+        /// is surfaced, kept, and still unresolved after a restart.
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public async Task Member_Takeover_KeepsTrustState_RestartFollowsPin_ConflictKept()
+        {
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var co = await SwarmKey.GenerateAsync(Crypto);
+            var device = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var owners = new[] { new SwarmOwner(root.PublicKey, "root", 1), new SwarmOwner(co.PublicKey, "co-owner", 1) };
+            var members = new[] { new SwarmMember(device.PublicKey, SwarmRole.Coordinator, 10, "member", 1) };
+            var r1 = (await SwarmRegistry.CreateSignedAsync(root, hiveId, 1, members, owners, Array.Empty<SwarmRevocation>())).ToWire();
+            var membership = new HiveMembership(device, root.PublicKey, hiveId, r1, TrackerUrl);
+            byte[]? kept = null;
+            var keeps = 0;
+            Task Keep(byte[] blob) { lock (this) { kept = blob; keeps++; } return Task.CompletedTask; }
+            async Task<byte[]> WaitKept(Func<RegistryVerifier, bool> done, string what)
+            {
+                var by = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < by)
+                {
+                    byte[]? blob; lock (this) blob = kept;
+                    if (blob != null && done(await RegistryVerifier.RestoreAsync(Crypto, hiveId, blob))) return blob;
+                    await Task.Delay(50);
+                }
+                throw new Exception($"the member did not keep {what} within 10 s");
+            }
+            var options = new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions, KeepTrustState = Keep };
+
+            HiveMember? m = null;
+            try
+            {
+                m = await HiveMember.StartAsync(Crypto, membership, null, options);
+                await WaitKept(v => v.Current?.Seq == 1, "its starting state");
+                var takeover = await RootRotation.CreateTakeoverAsync(co, hiveId, root.PublicKey, 1, 1);
+                RootRotation? rotated = null;
+                m.RootRotated += r => rotated = r;
+                Expect(await m.AcceptRootRotationAsync(takeover.ToWire()) == RegistryDecision.Accepted, "the member refused the takeover");
+                Expect(rotated != null && m.PinnedRoot.AsSpan().SequenceEqual(co.PublicKey), "RootRotated / PinnedRoot did not follow the takeover");
+                var afterTakeover = await WaitKept(v => v.PinnedRoot.AsSpan().SequenceEqual(co.PublicKey), "the takeover");
+                await m.DisposeAsync(); m = null;
+
+                // Restart from the kept state: the pin is the co-owner, and the new root's registry is accepted.
+                m = await HiveMember.StartAsync(Crypto, membership with { TrustState = afterTakeover }, null, options);
+                Expect(m.PinnedRoot.AsSpan().SequenceEqual(co.PublicKey), "the restarted member did not follow the takeover");
+                var r2 = (await SwarmRegistry.CreateSignedAsync(co, hiveId, 2, members, new[] { new SwarmOwner(co.PublicKey, "root", 1) },
+                    new[] { new SwarmRevocation(root.PublicKey, 2, "lost") })).ToWire();
+                Expect(await m.AcceptRegistryAsync(r2) == RegistryDecision.Accepted, "the restarted member refused the new root's registry");
+
+                // A rival out of the old root (a thief holding it): surfaced, kept, and still unresolved after a restart.
+                RotationConflict? surfaced = null;
+                m.RotationConflicted += c => surfaced = c;
+                var thief = await SwarmKey.GenerateAsync(Crypto);
+                var rival = await RootRotation.CreateSignedAsync(root, hiveId, thief.PublicKey, 1);
+                Expect(await m.AcceptRootRotationAsync(rival.ToWire()) == RegistryDecision.Conflict, "the rival was not a conflict");
+                Expect(surfaced != null && m.Conflict != null, "the conflict was not surfaced");
+                var conflicted = await WaitKept(v => v.IsConflicted, "the conflict");
+                await m.DisposeAsync(); m = null;
+                m = await HiveMember.StartAsync(Crypto, membership with { TrustState = conflicted }, null, options);
+                Expect(m.Conflict != null, "the restarted member forgot the conflict");
+                await m.ResolveConflictAsync(takeover);
+                Expect(m.Conflict == null && m.PinnedRoot.AsSpan().SequenceEqual(co.PublicKey), "resolving on the member did not keep the takeover");
+            }
+            finally
+            {
+                if (m != null) await m.DisposeAsync();
+            }
+        }
+
+        /// <summary>
         /// Browser: the tab election on the origin's real LockManager and BroadcastChannel (two leaderships in one page share them as two
         /// tabs do; Lore). The first to start leads, the second waits; "move it here" stops the leader (Releasing awaited) and hands over;
         /// the old leader queues again and takes back over when the new one goes away (disposed, as a closed tab).
