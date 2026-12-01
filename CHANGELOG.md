@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.3 (2026-12-01)
+
+No Hive code change. On SpawnDev.Swarm 0.3.5 (from 0.3.2), which brings:
+
+- **0.3.3:** a device paired AFTER an owner takeover connects to members holding the rotation chain. Before, every such
+  handshake failed with RotationRejected (SignerNotAuthorized), so the device never received registry pushes or learned it
+  was removed. Also, pairing invites carry a role and a co-owner flag: `CreateInvite(validFor, trackerUrl, role, coOwner)`.
+- **0.3.4:** SpawnDev.RTC 2.5.11. TURN credentials are re-requested after a tracker reconnect, and ICE diagnostics never
+  reset.
+- **0.3.5:** SpawnDev.RTC 2.5.12. Fixes the intermittent 20 s "SwarmLink: data channels did not open" between desktop
+  peers, an ICE responder race.
+
+The test runner's tracker moves to SpawnDev.RTC.Server 2.5.12 (from 2.5.3).
+
 ## 0.3.2 (2026-12-01)
 
 On SpawnDev.Swarm 0.3.2 (registry push, handshake 4; 0.3.0/0.3.1 members still connect).
