@@ -199,12 +199,19 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             HivePeerState Shared(string id) => new(id, "cuda", 12 * GB, Array.Empty<HiveResidentModel>(), new[] { "s1", "s2", "s3" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
             var c = Peer("c", budget: 12 * GB, cached: new[] { "s1", "s2", "s3" }, speed: 0.5); // slower, so the shared pair is tried first
             var skills = new[] { Skill("s1", 5 * GB), Skill("s2", 5 * GB), Skill("s3", 5 * GB) };
-            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a"), Shared("b"), c }, skills.Select(s => Want(s, rps: 0.1)).ToArray()));
+            var demand = skills.Select(s => Want(s, rps: 0.1)).ToArray();
+            var first = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a"), Shared("b"), c }, demand));
+            var budgets = first.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).OrderBy(d => d.PeerId).ToList();
+            Expect(budgets.Count == 2 && budgets.All(d => d.BudgetBytes == 6 * GB) && budgets[0].PeerId == "a" && budgets[1].PeerId == "b", $"expected SetBudget 6 GB to a and b: {Show(first)}");
+            // Both still advertise the whole 12 GB card (24 GB in force on it), so no Load goes to either before the shrinks are applied.
+            Expect(!first.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.PeerId is "a" or "b"), $"a Load went to a shared host before the shrinks were applied: {Show(first)}");
+            // The shrinks applied (both advertise 6 GB): the shared pair is loaded, never more than the card.
+            HivePeerState Applied(string id) => Shared(id) with { BudgetBytes = 6 * GB };
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Applied("a"), Applied("b"), c }, demand, first.Placement));
             long OnDevice(string id) => plan.Placement.Where(p => p.Value.Contains(id)).Sum(p => 5 * GB);
             Expect(OnDevice("a") + OnDevice("b") <= 12 * GB, $"the shared GPU holds {(OnDevice("a") + OnDevice("b")) / GB} GB of a 12 GB card: {Show(plan)}");
             Expect(plan.Placement.Count == 3, $"all three skills should be placed (one on c): {Show(plan)}");
-            var budgets = plan.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).OrderBy(d => d.PeerId).ToList();
-            Expect(budgets.Count == 2 && budgets.All(d => d.BudgetBytes == 6 * GB) && budgets[0].PeerId == "a" && budgets[1].PeerId == "b", $"expected SetBudget 6 GB to a and b: {Show(plan)}");
+            Expect(!plan.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget), $"the budgets moved again after being applied: {Show(plan)}");
         }
 
         /// <summary>
@@ -222,15 +229,23 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var b = Shared("b", 5 * GB);
             // small is placed on a (kept by stability, so it cannot be evicted for large), as smollm2 was in the dry run.
             var current = new Dictionary<string, IReadOnlyList<string>> { ["small"] = new[] { "a" } };
-            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { a, b }, new[] { Want(Skill("large", 6 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.05) }, current));
-            Expect(On(plan, "small").SequenceEqual(new[] { "a" }), $"small should stay on a: {Show(plan)}");
-            var on = On(plan, "large");
-            Expect(on.Count == 1, $"the 6 GB skill should be placed on one host of the 12 GB device (10 GB free): {Show(plan)}");
-            var loader = on[0];
-            Expect(plan.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.PeerId == loader && d.SkillKey == "large"), $"no Load for the large skill on {loader}: {Show(plan)}");
-            var budgets = plan.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).ToDictionary(d => d.PeerId, d => d.BudgetBytes);
-            long held(string id) => (id == "a" ? 2 * GB : 0) + (id == loader ? 6 * GB : 0);
+            var demand = new[] { Want(Skill("large", 6 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.05) };
+            var first = HivePlanner.Plan(new HiveSnapshot(new[] { a, b }, demand, current));
+            Expect(On(first, "small").SequenceEqual(new[] { "a" }), $"small should stay on a: {Show(first)}");
+            // Growing the loader's share shrinks the other host's, so the first plan only moves the budgets: the Load waits until the
+            // shrink is applied (Planner_SharedDevice_LoadWaitsForAnotherHostsShrink).
+            var budgets = first.Directives.Where(d => d.Kind == HiveDirectiveKind.SetBudget).ToDictionary(d => d.PeerId, d => d.BudgetBytes);
+            var grown = budgets.Where(kv => kv.Value > (kv.Key == "a" ? a : b).BudgetBytes).Select(kv => kv.Key).ToList();
+            Expect(grown.Count == 1, $"one host's share should grow to hold the 6 GB skill: {Show(first)}");
+            var loader = grown[0];
+            Expect(!first.Directives.Any(d => d.Kind == HiveDirectiveKind.Load), $"a Load went out with the other host's shrink unapplied: {Show(first)}");
             long Budget(string id) => budgets.TryGetValue(id, out var bb) ? bb : (id == "a" ? a : b).BudgetBytes;
+            // The budgets applied (each host advertises its new budget), nothing loaded yet: now the Load, and no budget moves.
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", Budget("a"), Res("small", 2 * GB)), Shared("b", Budget("b")) }, demand, first.Placement));
+            Expect(On(plan, "large").SequenceEqual(new[] { loader }), $"the 6 GB skill should be placed on {loader}, whose share grew: {Show(plan)}");
+            Expect(plan.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.PeerId == loader && d.SkillKey == "large"), $"no Load for the large skill on {loader}: {Show(plan)}");
+            Expect(!plan.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget), $"the budgets moved again after being applied: {Show(plan)}");
+            long held(string id) => (id == "a" ? 2 * GB : 0) + (id == loader ? 6 * GB : 0);
             foreach (var id in new[] { "a", "b" })
                 Expect(Budget(id) >= held(id), $"{id}'s budget ({Budget(id) / GB} GB) does not cover what it will hold ({held(id) / GB} GB): {Show(plan)}");
             Expect(Budget("a") + Budget("b") <= 12 * GB, $"the budgets exceed the 12 GB device: a {Budget("a")}, b {Budget("b")}: {Show(plan)}");
@@ -243,6 +258,54 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var placed = new Dictionary<string, IReadOnlyList<string>> { ["small"] = new[] { "a" }, ["large"] = new[] { loader } };
             var next = HivePlanner.Plan(new HiveSnapshot(new[] { After("a"), After("b") }, new[] { Want(Skill("large", 6 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.05) }, placed));
             Expect(next.Directives.Count == 0, $"the plan after the load should change nothing (no SetBudget swing): {Show(next)}");
+        }
+
+        /// <summary>
+        /// A partial view (Data's 3-machine M2, 2026-12-01): a coordinator that has not seen every member yet never raises a host's
+        /// share above what the host advertises. One host of a 12 GB device is known, advertising 6 GB; a whole view would give it all
+        /// 12 GB (it is alone on the device as far as the coordinator knows). With the partial view it gets no SetBudget, and a skill
+        /// that only fits by growing is not placed. The plan reports the view and the unseen members.
+        /// </summary>
+        [TestMethod]
+        public void Planner_PartialView_NeverGrowsAShare()
+        {
+            HivePeerState Shared(string id, long budget) => new(id, "cuda", budget, Array.Empty<HiveResidentModel>(), new[] { "small", "large" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
+            var demand = new[] { Want(Skill("large", 8 * GB), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.1) };
+            var whole = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", 6 * GB) }, demand));
+            Expect(whole.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget && d.PeerId == "a" && d.BudgetBytes == 12 * GB),
+                $"control: with a whole view the lone host should get the whole 12 GB device: {Show(whole)}");
+            var partial = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", 6 * GB) }, demand, PartialView: true, UnseenMembers: new[] { "b" }));
+            Expect(!partial.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget && d.BudgetBytes > 6 * GB), $"a partial view raised a share above the advert: {Show(partial)}");
+            Expect(On(partial, "large").Count == 0, $"the 8 GB skill only fits by growing a's 6 GB share, which a partial view must not do: {Show(partial)}");
+            Expect(On(partial, "small").SequenceEqual(new[] { "a" }), $"the 2 GB skill fits a's advertised 6 GB and should still be placed: {Show(partial)}");
+            Expect(partial.PartialView && partial.UnseenMembers!.SequenceEqual(new[] { "b" }), $"the plan does not report the partial view: {partial.PartialView} [{string.Join(",", partial.UnseenMembers ?? Array.Empty<string>())}]");
+            // A shrink is still allowed: a advertising more than an even share of what it can see is brought down.
+            var shrink = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", 12 * GB), Shared("b", 6 * GB) }, demand, PartialView: true, UnseenMembers: new[] { "c" }));
+            Expect(shrink.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget && d.PeerId == "a" && d.BudgetBytes == 6 * GB), $"a partial view should still shrink a's 12 GB to its 6 GB share: {Show(shrink)}");
+        }
+
+        /// <summary>
+        /// A shrink first, then the load it makes room for (Data, 2026-12-01): a newcomer b joins a device where a holds a grown 12 GB
+        /// budget. The plan shrinks a and would load on b; b's Load must wait until a has applied its smaller share, or for that moment
+        /// the budgets in force sum above the device. So the first plan sends a's SetBudget and leaves b out of the placement; the plan
+        /// after a acknowledges (a advertises its new budget) loads b.
+        /// </summary>
+        [TestMethod]
+        public void Planner_SharedDevice_LoadWaitsForAnotherHostsShrink()
+        {
+            // a's host runs another backend, and large needs cuda: only b can take it, so the load is on the OTHER host of the device.
+            HivePeerState Shared(string id, long budget, params HiveResidentModel[] resident) => new(id, id == "a" ? "opencl" : "cuda", budget, resident, new[] { "small", "large" }, DeviceId: "gpu0", DeviceTotalBytes: 12 * GB, SupportsSetBudget: true);
+            var demand = new[] { Want(new HiveSkill("large", new[] { new HiveModel("large", 5 * GB) }, RequiredBackend: "cuda"), rps: 0.1), Want(Skill("small", 2 * GB), rps: 0.1) };
+            var current = new Dictionary<string, IReadOnlyList<string>> { ["small"] = new[] { "a" } };
+            var first = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", 12 * GB, Res("small", 2 * GB)), Shared("b", 6 * GB) }, demand, current));
+            var shrinkA = first.Directives.FirstOrDefault(d => d.Kind == HiveDirectiveKind.SetBudget && d.PeerId == "a");
+            Expect(shrinkA != null && shrinkA.BudgetBytes < 12 * GB, $"a's grown 12 GB should be shrunk now that b shares the device: {Show(first)}");
+            Expect(!first.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.PeerId == "b"), $"b was sent a Load before a applied its smaller share: {Show(first)}");
+            Expect(!On(first, "large").Contains("b"), $"b is placed for large before its Load can be sent: {Show(first)}");
+            // a acknowledged: it now advertises the smaller budget. The next plan loads b.
+            var second = HivePlanner.Plan(new HiveSnapshot(new[] { Shared("a", shrinkA!.BudgetBytes, Res("small", 2 * GB)), first.Directives.Any(d => d.Kind == HiveDirectiveKind.SetBudget && d.PeerId == "b")
+                    ? Shared("b", first.Directives.First(d => d.Kind == HiveDirectiveKind.SetBudget && d.PeerId == "b").BudgetBytes) : Shared("b", 6 * GB) }, demand, first.Placement));
+            Expect(second.Directives.Any(d => d.Kind == HiveDirectiveKind.Load && d.SkillKey == "large"), $"once a applied its share the large skill should be loaded: {Show(second)}");
         }
 
         /// <summary>

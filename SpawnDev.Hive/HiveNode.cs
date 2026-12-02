@@ -19,6 +19,20 @@ namespace SpawnDev.Hive
         public TimeSpan PlanInterval { get; init; } = TimeSpan.FromSeconds(5);
         /// <summary>After taking a term, the longest the coordinator waits for a quorum of adverts before planning (Data's finding E).</summary>
         public TimeSpan AdvertWait { get; init; } = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// How long after its term begins a coordinator plans with a PARTIAL view while a registry member has not been seen (see
+        /// <see cref="Planning.HiveSnapshot.PartialView"/>: shares may shrink but not grow). After it, shares may grow even with
+        /// members unseen, and <see cref="HiveNode.PartialViewExpired"/> reports them. Default 3 minutes: longer than a realistic join
+        /// (Data's 3-machine M2, 2026-12-01: a peer on OpenCL took 114 s to publish its key).
+        /// </summary>
+        public TimeSpan PartialViewGrace { get; init; } = TimeSpan.FromMinutes(3);
+
+        /// <summary>
+        /// A member online this long without advertising counts as seen: it is a requester-only member (no host), so it shares no
+        /// device. Default 10 s, two advert intervals.
+        /// </summary>
+        public TimeSpan RequesterOnlyAfter { get; init; } = TimeSpan.FromSeconds(10);
         /// <summary>How long a refused or failed (peer, skill) pair is not used.</summary>
         public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(30);
         /// <summary>An unanswered directive is re-sent after this.</summary>
@@ -494,6 +508,16 @@ namespace SpawnDev.Hive
         private ulong _planSeq;
         private bool _termReady;
         private long _termStarted;
+        // Partial view (HiveSnapshot.PartialView): when each member was first online this term, and whether this term's grace ran out
+        // with members unseen (reported once per term).
+        private readonly Dictionary<string, long> _onlineSince = new(StringComparer.Ordinal);
+        private bool _partialViewExpiredRaised;
+
+        /// <summary>
+        /// Raised once per term when <see cref="HiveNodeOptions.PartialViewGrace"/> ran out with registry members still unseen: from
+        /// now on shares may grow without them. The argument lists them (device public keys, lowercase hex).
+        /// </summary>
+        public event Action<IReadOnlyList<string>>? PartialViewExpired;
         private long _nextPlan;
         private bool _planDirty;
         private readonly Dictionary<string, HiveAdvert> _adverts = new(StringComparer.Ordinal);
@@ -600,6 +624,7 @@ namespace SpawnDev.Hive
                 lock (_gate)
                 {
                     _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
+                    _onlineSince.Clear(); _partialViewExpiredRaised = false;
                     _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _assigned.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
@@ -612,6 +637,7 @@ namespace SpawnDev.Hive
             bool plan;
             lock (_gate)
             {
+                foreach (var p in online) _onlineSince.TryAdd(p, now);
                 if (!_termReady)
                 {
                     // Data's finding E: plan once a quorum has answered this term's request, or on the timeout, so a slow peer is not
@@ -703,7 +729,28 @@ namespace SpawnDev.Hive
                 // Demand: every router's report summed per skill.
                 var demand = _reports.Values.SelectMany(r => r.Report.Skills).GroupBy(d => d.Skill.Key, StringComparer.Ordinal)
                     .Select(g => new HiveSkillDemand(g.First().Skill, g.Sum(d => d.RequestsPerSecond), g.Max(d => d.ExpectedSecondsPerRequest))).ToList();
-                var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList());
+                // Partial view: a registry member is unseen this term when it has not advertised and has not been online long enough to
+                // be a requester-only member. This node itself is seen once it advertised, or at once when it hosts nothing.
+                var unseen = new List<string>();
+                if (_coordinator.Registry is { } registry)
+                    foreach (var m in registry.Members)
+                    {
+                        if (!registry.HasRole(m.DevicePublicKey, SwarmRole.Worker)) continue;
+                        var id = Id(m.DevicePublicKey);
+                        if (_adverts.ContainsKey(id)) continue;
+                        if (id == SelfId ? _host == null
+                            : _onlineSince.TryGetValue(id, out var since) && now - since >= (long)_o.RequesterOnlyAfter.TotalMilliseconds) continue;
+                        unseen.Add(id);
+                    }
+                unseen.Sort(StringComparer.Ordinal);
+                var partial = unseen.Count > 0 && now - _termStarted < (long)_o.PartialViewGrace.TotalMilliseconds;
+                if (unseen.Count > 0 && !partial && !_partialViewExpiredRaised)
+                {
+                    _partialViewExpiredRaised = true;
+                    var missing = unseen.ToArray();
+                    _ = Task.Run(() => { try { PartialViewExpired?.Invoke(missing); } catch { } });
+                }
+                var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList(), partial, unseen);
                 result = HivePlanner.Plan(snapshot, _o.Planner);
                 _planSeq++;
                 var skills = demand.ToDictionary(d => d.Skill.Key, d => d.Skill, StringComparer.Ordinal);

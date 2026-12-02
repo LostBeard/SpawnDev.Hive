@@ -18,6 +18,7 @@ namespace SpawnDev.Hive.Planning
                 .OrderBy(p => p.PeerId, StringComparer.Ordinal).Select(p => new PeerWork(p)).ToList();
             var byId = work.ToDictionary(w => w.Peer.PeerId, StringComparer.Ordinal);
             AssignDeviceShares(work);
+            if (snapshot.PartialView) CapSharesForPartialView(work);
             var unusable = new HashSet<(string, string)>(snapshot.Unusable ?? Array.Empty<(string, string)>());
             var current = snapshot.CurrentPlacement ?? new Dictionary<string, IReadOnlyList<string>>();
             var catalog = new Dictionary<string, HiveSkillDemand>(StringComparer.Ordinal);
@@ -68,7 +69,8 @@ namespace SpawnDev.Hive.Planning
                     // than an equal part of a shared device's free memory was never placed, though the device had room (SpawnDev.AI
                     // M2 dry run 2026-11-30: qwen3 2566 MB vs a 2564 MB share, 5129 MB free).
                     var grow = false;
-                    if (w == null) { w = BestCandidate(work, d, o, unusable, exclude: placement[key], grow: true); grow = w != null; }
+                    // Never with a partial view: a member not yet seen may share the device (see HiveSnapshot.PartialView).
+                    if (w == null && !snapshot.PartialView) { w = BestCandidate(work, d, o, unusable, exclude: placement[key], grow: true); grow = w != null; }
                     if (w == null) break; // nowhere it fits: placed on fewer peers than wanted
                     var (missing, mayEvict) = Admit(w, d.Skill, grow);
                     Reserve(w, d, want[key]);
@@ -108,7 +110,7 @@ namespace SpawnDev.Hive.Planning
                 unloads.Add(new HiveDirective(id, HiveDirectiveKind.Unload, skill, free, null));
             }
 
-            GrowDeviceShares(work);
+            if (!snapshot.PartialView) GrowDeviceShares(work);
 
             // Finding F: hosts on a shared device that can apply it get their share as their budget, when it moved enough.
             var budgets = new List<HiveDirective>();
@@ -119,10 +121,41 @@ namespace SpawnDev.Hive.Planning
                 budgets.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.SetBudget, "", Array.Empty<string>(), null, share));
             }
 
+            // A shrink first, then the loads it makes room for (Data, 2026-12-01). While a host on a device has not applied a smaller
+            // share (its advertised budget is still above it), a Load to ANOTHER host on that device could land first, and for that
+            // moment the budgets in force would sum above the device. Such loads wait for a later plan, once the shrink is
+            // acknowledged (the host re-advertises its new budget); that host is left out of the skill's placement until then, so
+            // no router sends it requests before its Load.
+            var shrinking = work.Where(w => w.Share is long s && w.Peer.SupportsSetBudget && w.DeviceGroup != null && s < w.Peer.BudgetBytes
+                    && budgets.Any(b => b.PeerId == w.Peer.PeerId)).ToList();
+            if (shrinking.Count > 0)
+            {
+                var deferred = loads.Where(l => byId.TryGetValue(l.PeerId, out var lw) && lw.DeviceGroup != null
+                    && shrinking.Any(s => !ReferenceEquals(s, lw) && ReferenceEquals(s.DeviceGroup, lw.DeviceGroup))).ToList();
+                foreach (var l in deferred)
+                {
+                    loads.Remove(l);
+                    if (placement.TryGetValue(l.SkillKey, out var ids)) ids.Remove(l.PeerId);
+                }
+            }
+
             return new HivePlan(
                 placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
                 retiring.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
-                budgets.Concat(unloads).Concat(loads).ToList());
+                budgets.Concat(unloads).Concat(loads).ToList(), snapshot.PartialView, snapshot.UnseenMembers ?? Array.Empty<string>());
+        }
+
+        // A partial view (HiveSnapshot.PartialView): a share may shrink but never grow above what the host already advertises (its
+        // budget in force), or what it holds when that is more. So a coordinator that has not seen every member yet cannot hand a
+        // host memory that an unseen host on the same device may be using under its own budget.
+        private static void CapSharesForPartialView(List<PeerWork> work)
+        {
+            foreach (var w in work)
+            {
+                if (w.Share is not long share) continue;
+                var held = w.Resident.Values.Sum(r => r.Bytes);
+                w.Share = Math.Min(share, Math.Max(w.Peer.BudgetBytes, held));
+            }
         }
 
         // Finding F (Data): hosts sharing a DeviceId split the device. Each keeps what it holds now; the device's remaining memory is

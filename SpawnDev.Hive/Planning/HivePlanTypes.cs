@@ -70,9 +70,17 @@ namespace SpawnDev.Hive.Planning
     /// <param name="CurrentPlacement">The last plan's placement: skill key to peer ids.</param>
     /// <param name="Retiring">The last plan's retiring entries (unplaced, not yet unloaded because busy): skill key to peer ids.</param>
     /// <param name="Unusable">(peer, skill) pairs that refused or failed a load recently; never chosen.</param>
+    /// <param name="PartialView">
+    /// The coordinator has not yet seen every member it may have to share a device with (HiveNode: a registry member that has not
+    /// advertised since the coordinator's term began, within <see cref="HiveNodeOptions.PartialViewGrace"/>). Then no host's share
+    /// grows above what it already advertises (or holds), and no placement grows a share: a member not yet seen may be on the same
+    /// device with its own budget in force, so a grown share could over-commit it (Data's 3-machine M2, 2026-12-01: a member that
+    /// planned before meeting anyone gave itself the whole device while another host held half of it).
+    /// </param>
+    /// <param name="UnseenMembers">The members the coordinator had not seen when it planned (for logs and gates; empty when whole).</param>
     public sealed record HiveSnapshot(IReadOnlyList<HivePeerState> Peers, IReadOnlyList<HiveSkillDemand> Demand,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? CurrentPlacement = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? Retiring = null,
-        IReadOnlyCollection<(string PeerId, string SkillKey)>? Unusable = null);
+        IReadOnlyCollection<(string PeerId, string SkillKey)>? Unusable = null, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null);
 
     /// <summary>What a directive asks a peer to do.</summary>
     public enum HiveDirectiveKind
@@ -100,9 +108,12 @@ namespace SpawnDev.Hive.Planning
     /// <summary>The planner's output.</summary>
     /// <param name="Placement">Skill key to peer ids, best first: where routers send new requests.</param>
     /// <param name="Retiring">Skill key to peer ids no longer placed but still busy: unloaded by a later plan once idle.</param>
-    /// <param name="Directives">Unloads first, then loads, in a deterministic order.</param>
+    /// <param name="Directives">SetBudget first, then unloads, then loads, in a deterministic order.</param>
+    /// <param name="PartialView">The snapshot's <see cref="HiveSnapshot.PartialView"/>: shares were capped, nothing grew.</param>
+    /// <param name="UnseenMembers">The snapshot's unseen members. Non-empty with PartialView false means the grace ran out with them
+    /// still unseen, and shares may have grown without them.</param>
     public sealed record HivePlan(IReadOnlyDictionary<string, IReadOnlyList<string>> Placement, IReadOnlyDictionary<string, IReadOnlyList<string>> Retiring,
-        IReadOnlyList<HiveDirective> Directives);
+        IReadOnlyList<HiveDirective> Directives, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null);
 
     /// <summary>Planner tuning.</summary>
     public sealed class HivePlannerOptions

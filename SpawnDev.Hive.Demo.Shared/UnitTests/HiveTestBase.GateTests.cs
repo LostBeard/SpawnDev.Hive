@@ -228,6 +228,58 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A coordinator that has not seen every member plans with a partial view (Data's 3-machine M2, 2026-12-01: a member that had
+        /// met no one gave its own host the whole shared device while another host held half of it). A alone, top-ranked in a registry
+        /// of three, coordinates; its host advertises 6 GB of a 12 GB shared device. While B and C are unseen, every plan is partial
+        /// and the host keeps 6 GB (a whole view would raise it to 12). When the grace runs out with them still unseen,
+        /// PartialViewExpired names them and the share may grow.
+        /// </summary>
+        [TestMethod(Timeout = 90_000)]
+        public async Task Node_PartialView_NoGrowUntilEveryMemberSeenOrGraceEnds()
+        {
+            const long GBx = 1_000_000_000;
+            var root = await SwarmKey.GenerateAsync(Crypto);
+            var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
+            var ka = await SwarmKey.GenerateAsync(Crypto);
+            var kb = await SwarmKey.GenerateAsync(Crypto);
+            var kc = await SwarmKey.GenerateAsync(Crypto);
+            var reg = await SwarmRegistry.CreateSignedAsync(root, hiveId, 1,
+                new[] { new SwarmMember(ka.PublicKey, SwarmRole.Coordinator, 50, "A", 1), new SwarmMember(kb.PublicKey, SwarmRole.Coordinator, 10, "B", 1), new SwarmMember(kc.PublicKey, SwarmRole.Worker, 5, "C", 1) },
+                new[] { new SwarmOwner(root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>());
+            var v = new RegistryVerifier(Crypto, hiveId, root.PublicKey);
+            Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry");
+            var host = new HiveTestHost("test", 6 * GBx, Array.Empty<string>(), TimeSpan.Zero) { DeviceId = "gpu0", DeviceTotalBytes = 12 * GBx, SupportsSetBudget = true };
+            using var coordinator = new SwarmCoordinator(Crypto, ka, v, GateLease);
+            var grace = TimeSpan.FromSeconds(4);
+            using var node = new HiveNode(coordinator, ka.PublicKey, host, new HiveNodeOptions
+            {
+                AdvertInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromMilliseconds(500), AdvertWait = TimeSpan.FromSeconds(1), PartialViewGrace = grace,
+            });
+            var plans = new List<HivePlan>();
+            node.Planned += p => { lock (plans) plans.Add(p); };
+            var expired = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            node.PartialViewExpired += m => expired.TrySetResult(m);
+            coordinator.Start(); node.Start();
+            var started = DateTime.UtcNow;
+            var unseenIds = new[] { kb, kc }.Select(k => Convert.ToHexString(k.PublicKey).ToLowerInvariant()).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            // Inside the grace: plans happen, all partial, naming B and C, and the host's budget never grows.
+            var by = DateTime.UtcNow.AddSeconds(20);
+            while (true) { lock (plans) if (plans.Count >= 2) break; if (DateTime.UtcNow > by) throw new Exception($"A did not plan alone (coordinator {coordinator.IsCoordinator})"); await Task.Delay(100); }
+            List<HivePlan> early;
+            lock (plans) early = plans.ToList();
+            Expect(early.All(p => p.PartialView && p.UnseenMembers!.SequenceEqual(unseenIds)), $"a plan inside the grace was not partial over B and C: {string.Join("; ", early.Select(p => $"{p.PartialView} [{string.Join(",", p.UnseenMembers ?? Array.Empty<string>())}]"))}");
+            Expect(host.BudgetBytes == 6 * GBx, $"the lone host's budget grew to {host.BudgetBytes / GBx} GB with B and C unseen");
+            Expect(!early.SelectMany(p => p.Directives).Any(d => d.Kind == HiveDirectiveKind.SetBudget && d.BudgetBytes > 6 * GBx), "a plan inside the grace raised a share");
+            // The grace ends with B and C still unseen: reported once, and the share may now grow to the whole device.
+            var missing = await Within(expired.Task, 20000, "PartialViewExpired");
+            Expect(missing.SequenceEqual(unseenIds), $"PartialViewExpired named [{string.Join(",", missing)}], expected B and C");
+            Expect(DateTime.UtcNow - started >= grace - TimeSpan.FromMilliseconds(200), "the grace ended early");
+            by = DateTime.UtcNow.AddSeconds(10);
+            while (host.BudgetBytes != 12 * GBx && DateTime.UtcNow < by) await Task.Delay(100);
+            Expect(host.BudgetBytes == 12 * GBx, $"after the grace the lone host's share should grow to the whole device, got {host.BudgetBytes / GBx} GB");
+        }
+
+        /// <summary>
         /// Wire version 2 on live sessions: a directive of a kind this member does not know (from a newer coordinator) is answered
         /// Refused("unsupported ..."), and a Hive message type it does not know is dropped and counted; neither closes the session.
         /// </summary>

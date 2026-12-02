@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.4 (2026-12-01)
+
+On SpawnDev.Swarm 0.3.7. The device-share fixes Data's 3-machine M2 found (2026-12-01): no over-commit of a shared device,
+whatever the timing.
+
+- **Partial view: no share grows until every member has been seen.**
+  - A coordinator that has not seen every registry member since its term began plans with
+    `HiveSnapshot.PartialView`: a host's share may shrink, but never grows above what it advertises (or holds), and no
+    placement grows a share.
+  - A member counts as seen when it advertised, or when it was online `RequesterOnlyAfter` (10 s) without advertising, which
+    makes it a requester-only member. This node itself counts as seen at once when it hosts nothing.
+  - Before, a coordinator that knew only some of a device's hosts gave them the unclaimed memory, while an unseen host on the
+    same device had its own budget in force. In the M2 run, a member that planned alone during a startup split-brain gave its
+    host the whole 8488 MB device while another host held 4244 MB.
+  - `HiveNodeOptions.PartialViewGrace` (default 3 minutes, longer than a realistic join; an OpenCL peer took 114 s to publish
+    its key) ends the partial view even with members missing. `HiveNode.PartialViewExpired` names them, once per term.
+  - `HivePlan.PartialView` and `HivePlan.UnseenMembers` expose it to gates.
+- **A Load waits for another host's unapplied shrink.** While a host on a device still advertises more than its new, smaller
+  share, Loads to the device's other hosts wait for a later plan, once the shrink is acknowledged. Until then that host is left
+  out of the skill's placement. Before, the Load could land first, and for that moment the budgets in force summed above the
+  device.
+- Swarm 0.3.7 also removes the cause of that split-brain: a member that has not met anyone waits for the registry's
+  higher-ranked members before claiming the lease.
+- Tests:
+  - `Planner_PartialView_NeverGrowsAShare`;
+  - `Planner_SharedDevice_LoadWaitsForAnotherHostsShrink`;
+  - `Node_PartialView_NoGrowUntilEveryMemberSeenOrGraceEnds`, in which a lone coordinator keeps its host at the advertised
+    6 GB of a 12 GB device until the grace ends, then PartialViewExpired names the unseen members and the share grows.
+- `Planner_SharedDevice_SkillLargerThanEqualShare_PlacedByGrowingShare` now checks the ordering: SetBudgets first, the Load
+  once they are applied.
+
 ## 0.3.3 (2026-12-01)
 
 No Hive code change. On SpawnDev.Swarm 0.3.5 (from 0.3.2), which brings:
