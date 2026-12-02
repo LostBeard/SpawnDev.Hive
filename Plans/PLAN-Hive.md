@@ -356,7 +356,9 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
     - **Real-model M2 across 3 machines: RUN 2026-12-01** (GATEGAMER RTX 2060 + Yoda RTX 4070 + Lore's NV1080 RX 590 on OpenCL; Data's `SpawnDev.AI.Hive.Gate` hive-peer / hive-m2-remote; smollm2 360M + qwen3 1.7B from Ollama).
       - Green: 24/26. Placement, greedy text, the squeeze, local route, stale placement, re-place, mid-stream failover across machines (kill to done 10.6 s, identical text) and 18/18 requests all PASSED.
       - The 2 FAILs were real: a startup split-brain over-committed the shared device (12732 MB promised on 8488 for ~0.8 s). Fixed by Swarm 0.3.7 (registry rank before any lease) and Hive 0.3.4 (partial view never grows a share; a Load waits for another host's shrink).
-      - All three reds (setbudget, die, failover) failed where intended. Rerun on Swarm 0.3.7 / Hive 0.3.4 pending (Data).
+      - All three reds (setbudget, die, failover) failed where intended.
+      - **RERUN 2026-12-01 23:00 on Swarm 0.3.7 / Hive 0.3.4 (SpawnDev.AI ae78c01): green 28/28.** No over-commit (largest 8488 of 8488 MB), only C coordinated, failover kill-to-done 9.8 s.
+      - Reds: setbudget 18 FAIL (a host that never applies its shrink now blocks loads on the device instead of over-committing it, by design), die 4, failover 3. Real-model M2 across machines: DONE.
     - (the browser lane is DONE: Hive runs on PMT with a WASM lane, `WasmHiveTests`, 86 tests per gate as of 0.3.4) the real-model M2 with SpawnDev.AI's host (Data's `/ai/hive` routes behind `IHiveSkillHost`) on two or three machines, which needs ML's `mayDrop` for the strict mayEvict (Tuvok, asked by Data).
 - **M3 - Phone specialist.** A phone joins the demo hive by pairing QR code and is assigned a small model plus a topic LoRA. `Classify -> Route` sends topic questions to it.
 - **M4 - SpawnGen remote slice.**
