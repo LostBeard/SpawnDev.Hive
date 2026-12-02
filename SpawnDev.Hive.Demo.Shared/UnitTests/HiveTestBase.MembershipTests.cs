@@ -36,6 +36,29 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// HiveMemberOptions.OnNode (Data, 2026-12-02): an app gets the node as soon as it exists, before it starts and before any
+        /// session, so a host that observes it (SpawnDev.AI's worker host) cannot miss a directive that arrives early. Called once,
+        /// with the member's own node, before StartAsync returns.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_OnNode_GivenTheNodeBeforeItStarts()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            var seen = new List<HiveNode>();
+            HiveMember? a = null;
+            try
+            {
+                a = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                    new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions, OnNode = n => { lock (seen) seen.Add(n); } });
+                lock (seen) Expect(seen.Count == 1 && ReferenceEquals(seen[0], a.Node), $"OnNode was called {seen.Count} time(s){(seen.Count == 1 ? ", with another node" : "")}, expected once with the member's node");
+            }
+            finally
+            {
+                if (a != null) await a.DisposeAsync();
+            }
+        }
+
+        /// <summary>
         /// Two members started from memberships meet through the test server's tracker and route: B's request for A's skill goes to A.
         /// B starts with registry 1, A with registry 2: B learns 2 in the handshake and KEEPS it (Lore: a member that kept only registries
         /// handed to it restarted with an older one). A's starting registry is not "kept" again; one handed to A later (3) is.

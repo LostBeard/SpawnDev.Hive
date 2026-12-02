@@ -69,6 +69,13 @@ namespace SpawnDev.Hive.Membership
         /// <summary>Called for each authenticated session before it starts, after Swarm and Hive attached (an app attaches its own types here).</summary>
         public Action<SwarmSession>? OnSession { get; init; }
 
+        /// <summary>
+        /// Called once with this member's <see cref="HiveNode"/> as soon as it exists: before it starts and before any session,
+        /// so no directive can arrive first. For a host that observes the node, such as SpawnDev.AI's worker host announcing Loads
+        /// to its SharedWorker (Data, 2026-12-02: a Load that came before the app's own Observe(member.Node) was not announced).
+        /// </summary>
+        public Action<HiveNode>? OnNode { get; init; }
+
         /// <summary>Socket options for the tracker connection (e.g. pinning a self-hosted tracker's certificate), or null.</summary>
         public Action<System.Net.WebSockets.ClientWebSocketOptions>? ConfigureSocket { get; init; }
 
@@ -207,6 +214,7 @@ namespace SpawnDev.Hive.Membership
             var verifier = await membership.VerifierAsync(crypto);
             var coordinator = new SwarmCoordinator(crypto, membership.DeviceKey, verifier, o.LeaseDuration);
             var node = new HiveNode(coordinator, membership.DeviceKey.PublicKey, host, o.Node);
+            o.OnNode?.Invoke(node);
             HiveMember? member = null;
             var connector = new SwarmConnector(crypto, membership.DeviceKey, verifier, membership.TrackerUrl, o.RtcConfig)
             {

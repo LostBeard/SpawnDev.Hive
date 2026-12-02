@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.5 (2026-12-02)
+
+On SpawnDev.Swarm 0.3.9.
+
+- `HiveMemberOptions.OnNode(HiveNode)`: called once, as soon as the member's node exists, before it starts and before any
+  session. A host that observes the node (SpawnDev.AI's SharedWorker host announcing Loads to its worker) can no longer miss a
+  directive that arrives before the app gets `member.Node` back from `StartAsync`. Data found this building SpawnDev.AI's
+  browser hive member. Test `Member_OnNode_GivenTheNodeBeforeItStarts`, red without the call.
+- Swarm 0.3.9: `HiveMember.DisposeAsync` (through `SwarmConnector.DisposeAsync`) now closes its sessions with a goodbye before
+  the connections, so its peers see `RemoteClosed` instead of `ChannelClosed`.
+
 ## 0.3.4 (2026-12-01)
 
 On SpawnDev.Swarm 0.3.7. The device-share fixes Data's 3-machine M2 found (2026-12-01): no over-commit of a shared device,

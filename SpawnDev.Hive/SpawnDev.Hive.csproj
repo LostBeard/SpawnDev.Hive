@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.3.4</Version>
+		<Version>0.3.5</Version>
 		<PackageId>SpawnDev.Hive</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
@@ -12,13 +12,13 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<PackageReleaseNotes>v0.3.4: a coordinator with a partial view never grows a share, and a Load waits for another host's unapplied shrink (no over-commit of a shared device). See CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.5: HiveMemberOptions.OnNode (the node before it starts); on SpawnDev.Swarm 0.3.9 (a member that shuts down says goodbye). See CHANGELOG.md.</PackageReleaseNotes>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.3.7" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.3.9" />
 	</ItemGroup>
 
 	<ItemGroup>
