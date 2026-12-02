@@ -2,7 +2,23 @@
 
 **Authors:** TJ (Captain) + Seven
 **Date:** 2026-11-29
-**Status:** Design. Nothing built yet.
+**Status (2026-12-02, Seven):** RELEASED, **0.3.5 on nuget.org** (on SpawnDev.Swarm 0.3.9). Gate 88/0, both lanes.
+- **Milestones:**
+  - M0: Swarm is built and released. The P2P re-point did not happen: SpawnDev.ILGPU.P2P was deprecated on nuget.org instead (Data, 2026-11-30); re-pointing it is Data's call.
+  - M1 (two-peer chat, Data's SpawnDev.AI) is done.
+  - M2 (planner) is done in process and across three machines with real models (green 28/28 on Hive 0.3.4, 2026-12-01; see "Milestones and gates").
+  - M4's list (SpawnGen remote slices, Lore) is done.
+  - Not started: M3 (phone specialist), M5 (collective ops) and M6 (weight seeding). Each needs library work from other editors first (see "Library changes the hive needs").
+- **Consumers:** SpawnDev.AI has a desktop host, plus a browser member whose compute is in a SharedWorker (SpawnDevAiWorkerHiveHost, BrowserHiveMember, Data). SpawnGen has its desktop app and browser Studio (HiveSliceMember, Lore).
+
+**Where to pick up (fresh session):**
+- Nothing of Seven's is blocked in Hive. The next milestones (M3, M5, M6) wait on others' library work: ML (Tuvok) and WebTorrent private swarms (Tuvok).
+- Before ANY Hive release, run SpawnGen's hive tests (ServerHiveTests and SpawnGen.Hive.Tests) on a local prerelease: a scratch clone of SpawnGen pointed at a scratch feed with `-p:Version=X-dbgN`. 0.2.6 once broke SpawnGen for four releases while Hive's own gate stayed green.
+- **The 3-machine M2 harness is Data's:** SpawnDev.AI.Hive.Gate (`hive-peer`, `hive-m2-remote`; README-multi-machine.md).
+  - Machines: GATEGAMER (Seven) hosts the tracker (RTC.ServerApp, port 5590) and one peer. Yoda (Data) runs a peer and the coordinator. NV1080 (Lore, RX 590: `--backend opencl`) runs the third peer.
+  - Enrolment share: `\\YODA\TData\users\tj\Projects\_DevComms\hive-m2\<run folder>` (GATEGAMER sees it as S:).
+  - Start the coordinator BEFORE the peers on each run, or a peer joins the previous run from its leftover files.
+- Recent, in CHANGELOG.md: 0.3.4 no over-commit of a shared device (partial view, a Load waits for an unapplied shrink); 0.3.5 `HiveMemberOptions.OnNode`.
 **Inputs:** TJ's idea (2026-11-29), Gemini's DoE/MoA brainstorm (`SpawnDev.ILGPU.ML/ml-p2p-mixture-of-agents.md`), Lore's SpawnGen executor notes (2026-11-29), the existing `SpawnDev.ILGPU.P2P` code.
 
 ---
