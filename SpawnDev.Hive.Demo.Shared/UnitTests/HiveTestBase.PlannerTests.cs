@@ -51,6 +51,27 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 $"planned seconds: fast measured 0.5, slow 2 / 0.25 = 8: {(s == null ? "none" : string.Join(", ", s))}");
         }
 
+        /// <summary>
+        /// 0.3.6-local.3: the plan carries each placed pair's seconds until ready, from the peer's ADVERT (not the plan's own Loads):
+        /// on disk = LoadSecondsPerGB, not on disk = DownloadSecondsPerGB, resident = 0. Lore's two-machine run, 2026-12-07: a peer that
+        /// had to download the weights was picked as if it held them.
+        /// </summary>
+        [TestMethod]
+        public void Planner_ReadySeconds_FromTheAdvert()
+        {
+            var chat = Skill("chat"); // 4 GB
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("cached", cached: new[] { "chat" }), Peer("cold"), Peer("warm", resident: new[] { Res("chat") }) },
+                new[] { Want(chat, rps: 5, secs: 2) }));
+            var r = plan.ReadySeconds?["chat"];
+            Expect(r != null && On(plan, "chat").All(r.ContainsKey), $"every placed pair needs a ready time: {Show(plan)}");
+            Expect(plan.Directives.Any(d => d.Kind == HiveDirectiveKind.Load), $"the plan should load on a peer without the model: {Show(plan)}");
+            var o = new HivePlannerOptions();
+            foreach (var (peer, expected) in new[] { ("cached", 4 * o.LoadSecondsPerGB), ("cold", 4 * o.DownloadSecondsPerGB), ("warm", 0.0) })
+                if (r!.TryGetValue(peer, out var got))
+                    Expect(Math.Abs(got - expected) < 1e-9, $"{peer}: ready {got} s, expected {expected} s: {string.Join(", ", r)}");
+            Expect(r!.ContainsKey("warm") && r.Count >= 2, $"expected the warm peer and at least one other placed: {Show(plan)}");
+        }
+
         /// <summary>A peer that already holds the model gets the skill, and no load is sent.</summary>
         [TestMethod]
         public void Planner_ResidentPeer_ChosenWithoutLoad()

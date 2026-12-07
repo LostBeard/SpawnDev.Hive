@@ -74,7 +74,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var empty = HiveWire.DecodePlacement(HiveWire.Encode(echo with { StaleSeen = Array.Empty<HiveStalePair>() }));
             Expect(empty.StaleSeen != null && empty.StaleSeen.Count == 0, "an empty StaleSeen decoded as absent");
             // 0.3.6: the planned seconds per request per placed pair (extension 3), alone and after StaleSeen's extensions 1 and 2.
-            Expect(placement.SecondsPerRequest == null, "a placement without timing decoded some (it must stay null: an older coordinator)");
+            Expect(placement.SecondsPerRequest == null && placement.ReadySeconds == null, "a placement without timing decoded some (it must stay null: an older coordinator)");
             var timing = new Dictionary<string, IReadOnlyDictionary<string, double>>
             {
                 ["b"] = new Dictionary<string, double> { ["p2"] = 8.25, ["p1"] = 30.5 },
@@ -83,7 +83,8 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             foreach (var stale in new IReadOnlyList<HiveStalePair>?[] { null, new[] { new HiveStalePair("p2", "a") { ReportId = 9 } } })
             {
                 var timed = HiveWire.DecodePlacement(HiveWire.Encode(new HivePlacementMessage(6, 1, new Dictionary<string, IReadOnlyList<string>> { ["b"] = new[] { "p2", "p1" }, ["a"] = new[] { "p3" } })
-                    { StaleSeen = stale, SecondsPerRequest = timing }));
+                    { StaleSeen = stale, SecondsPerRequest = timing, ReadySeconds = new Dictionary<string, IReadOnlyDictionary<string, double>> { ["b"] = new Dictionary<string, double> { ["p1"] = 120, ["p2"] = 0 } } }));
+                Expect(timed.ReadySeconds is { } rd && rd.Count == 1 && rd["b"]["p1"] == 120 && rd["b"]["p2"] == 0, "placement ready seconds (extension 4) did not round-trip");
                 Expect(timed.SecondsPerRequest is { } got && got.Count == 2 && got["b"]["p2"] == 8.25 && got["b"]["p1"] == 30.5 && got["a"]["p3"] == 0.000001,
                     $"placement timing did not round-trip (StaleSeen {(stale == null ? "absent" : "present")})");
                 Expect(stale == null ? timed.StaleSeen == null : timed.StaleSeen!.SequenceEqual(stale), "StaleSeen changed beside timing");
@@ -205,6 +206,15 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(HiveNode.ChooseRoute(new[] { here, desktop }, 5, 20_000_000) == "desk", "the faster desktop wins despite the transfer");
             // Its queue counts: with 3 already outstanding there the desktop costs 4 x 8 + 2 = 34 s, more than 30 s here.
             Expect(HiveNode.ChooseRoute(new[] { here, desktop with { Outstanding = 3 } }, 5, 20_000_000) == "me", "a busy desktop loses to this device");
+            // The ready term (Lore's two-machine run): this device has the weights on disk (2 s to load) but serves in 30 s; the desktop
+            // serves in 8 s but must download them first (120 s). This device wins until the desktop holds the weights.
+            var cachedHere = here with { ReadySeconds = 2 };
+            var coldDesk = desktop with { ReadySeconds = 120 };
+            var withReady = HiveNode.EstimateRoutes(new[] { cachedHere, coldDesk }, 5, 20_000_000);
+            Expect(withReady[0].EstimatedSeconds == 32 && withReady[0].ReadySeconds == 2 && withReady[1].EstimatedSeconds == 130 && withReady[1].ReadySeconds == 120,
+                $"ready + service + transfer: {string.Join("; ", withReady)}");
+            Expect(HiveNode.ChooseRoute(new[] { cachedHere, coldDesk }, 5, 20_000_000) == "me", "a desktop that must download first loses to this device");
+            Expect(HiveNode.ChooseRoute(new[] { cachedHere, coldDesk with { ReadySeconds = 0 } }, 5, 20_000_000) == "desk", "once the desktop holds the weights it wins");
             // A peer without a known time falls back to the caller's expected seconds.
             var unknown = HiveNode.EstimateRoutes(new[] { new HiveNode.RouteCandidate("x", false, 1, 1e9) }, 5, 0);
             Expect(unknown[0].SecondsPerRequest == 5 && unknown[0].EstimatedSeconds == 10, $"unknown peer: 2 x 5 s: {string.Join("; ", unknown)}");

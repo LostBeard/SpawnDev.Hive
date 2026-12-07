@@ -80,8 +80,10 @@ namespace SpawnDev.Hive
     /// SpeedFactor; the caller's expected seconds when neither is known.</param>
     /// <param name="Outstanding">Requests this router already has outstanding there.</param>
     /// <param name="TransferSeconds">The request's bytes over the measured link speed (0 for this device).</param>
-    /// <param name="EstimatedSeconds">(Outstanding + 1) x SecondsPerRequest + TransferSeconds.</param>
-    public sealed record HiveRouteEstimate(string PeerId, bool IsSelf, double SecondsPerRequest, int Outstanding, double TransferSeconds, double EstimatedSeconds);
+    /// <param name="EstimatedSeconds">ReadySeconds + (Outstanding + 1) x SecondsPerRequest + TransferSeconds.</param>
+    /// <param name="ReadySeconds">Time until the peer holds the skill's models in memory (a load, or a download first): for a remote
+    /// peer the coordinator's (<see cref="HivePlacementMessage.ReadySeconds"/>), for this device from its own resident and cached models.</param>
+    public sealed record HiveRouteEstimate(string PeerId, bool IsSelf, double SecondsPerRequest, int Outstanding, double TransferSeconds, double EstimatedSeconds, double ReadySeconds = 0);
 
     /// <summary>
     /// One hive member (PLAN-Hive, M2 design): its peer agent (advertises, carries out directives through its <see cref="IHiveSkillHost"/>),
@@ -474,9 +476,9 @@ namespace SpawnDev.Hive
                 if (exclude?.Contains(p) == true || _stale.ContainsKey((p, skillKey))) continue;
                 if (p != SelfId && (!_sessions.TryGetValue(p, out var s) || s.Closed.IsCompleted)) continue;
                 candidates.Add(new RouteCandidate(p, p == SelfId, _outstanding.GetValueOrDefault(p), _linkBytesPerSecond.TryGetValue(p, out var bps) ? bps : _o.DefaultBytesPerSecond,
-                    ServiceSeconds(skillKey, p, expectedSeconds)));
+                    ServiceSeconds(skillKey, p, expectedSeconds), ReadySecondsFor(skill, p)));
             }
-            if (local && !candidates.Any(c => c.IsSelf)) candidates.Add(new RouteCandidate(SelfId, true, _outstanding.GetValueOrDefault(SelfId), 0, ServiceSeconds(skillKey, SelfId, expectedSeconds)));
+            if (local && !candidates.Any(c => c.IsSelf)) candidates.Add(new RouteCandidate(SelfId, true, _outstanding.GetValueOrDefault(SelfId), 0, ServiceSeconds(skillKey, SelfId, expectedSeconds), ReadySecondsFor(skill, SelfId)));
             var estimates = EstimateRoutes(candidates, expectedSeconds, transferBytes);
             return (Best(estimates), estimates);
         }
@@ -495,10 +497,19 @@ namespace SpawnDev.Hive
             return 0;
         }
 
-        // This device's last host state (SendAdvertAsync), for ServiceSeconds. Under _gate.
+        // Called under _gate. Seconds until the peer holds the skill's models: this device from its own last host state; a remote peer
+        // from the placement (the coordinator's view, 0 once it acknowledged the Load Ready); 0 when unknown.
+        private double ReadySecondsFor(HiveSkill skill, string peerId)
+        {
+            if (peerId == SelfId && _selfState is { } st) return HivePlanner.ReadySeconds(st.Resident, st.Cached, skill, _o.Planner);
+            if (_placement?.ReadySeconds is { } map && map.TryGetValue(skill.Key, out var perPeer) && perPeer.TryGetValue(peerId, out var s) && s > 0) return s;
+            return 0;
+        }
+
+        // This device's last host state (SendAdvertAsync), for ServiceSeconds and ReadySecondsFor. Under _gate.
         private HiveHostState? _selfState;
 
-        internal readonly record struct RouteCandidate(string PeerId, bool IsSelf, int Outstanding, double BytesPerSecond, double SecondsPerRequest = 0);
+        internal readonly record struct RouteCandidate(string PeerId, bool IsSelf, int Outstanding, double BytesPerSecond, double SecondsPerRequest = 0, double ReadySeconds = 0);
 
         /// <summary>
         /// The router's choice (pure, for tests): the lowest (requests this router has outstanding there + 1) x seconds per request, plus
@@ -508,8 +519,8 @@ namespace SpawnDev.Hive
         internal static string? ChooseRoute(IReadOnlyList<RouteCandidate> candidates, double expectedSeconds, long transferBytes)
             => Best(EstimateRoutes(candidates, expectedSeconds, transferBytes));
 
-        /// <summary>Each candidate's estimate (pure, for tests): (outstanding + 1) x its seconds per request (the caller's expected seconds
-        /// when it has none), plus transferBytes over its link speed (zero for this device).</summary>
+        /// <summary>Each candidate's estimate (pure, for tests): its seconds until ready, plus (outstanding + 1) x its seconds per request
+        /// (the caller's expected seconds when it has none), plus transferBytes over its link speed (zero for this device).</summary>
         internal static IReadOnlyList<HiveRouteEstimate> EstimateRoutes(IReadOnlyList<RouteCandidate> candidates, double expectedSeconds, long transferBytes)
         {
             var list = new HiveRouteEstimate[candidates.Count];
@@ -518,7 +529,8 @@ namespace SpawnDev.Hive
                 var c = candidates[i];
                 var service = Math.Max(c.SecondsPerRequest > 0 ? c.SecondsPerRequest : expectedSeconds, 0.001);
                 var transfer = c.IsSelf ? 0 : transferBytes / Math.Max(1.0, c.BytesPerSecond);
-                list[i] = new HiveRouteEstimate(c.PeerId, c.IsSelf, service, c.Outstanding, transfer, (c.Outstanding + 1) * service + transfer);
+                var ready = Math.Max(0, c.ReadySeconds);
+                list[i] = new HiveRouteEstimate(c.PeerId, c.IsSelf, service, c.Outstanding, transfer, ready + (c.Outstanding + 1) * service + transfer, ready);
             }
             return list;
         }
@@ -604,6 +616,18 @@ namespace SpawnDev.Hive
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _currentPlacement = new Dictionary<string, IReadOnlyList<string>>();
         // The current plan's seconds per request per placed pair (HivePlan.SecondsPerRequest), broadcast with the placement.
         private IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? _currentSeconds;
+        // The current plan's seconds until ready per placed pair (HivePlan.ReadySeconds); broadcast through ReadyNow.
+        private IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? _currentReady;
+
+        // Called under _gate: the plan's ready seconds with 0 for every pair whose Load the peer has acknowledged Ready since the plan.
+        private Dictionary<string, IReadOnlyDictionary<string, double>>? ReadyNow(IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? planned)
+        {
+            if (planned == null) return null;
+            var map = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+            foreach (var (skill, peers) in planned)
+                map[skill] = peers.ToDictionary(p => p.Key, p => _assigned.ContainsKey((p.Key, skill)) ? 0 : p.Value, StringComparer.Ordinal);
+            return map;
+        }
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _retiring = new Dictionary<string, IReadOnlyList<string>>();
 
         /// <summary>The coordinator's last plan (null on a member that has not planned in its current term).</summary>
@@ -693,6 +717,7 @@ namespace SpawnDev.Hive
                     _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _assigned.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _currentSeconds = _placement?.SecondsPerRequest;
+                    _currentReady = _placement?.ReadySeconds;
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
                     LastPlan = null;
                 }
@@ -746,7 +771,7 @@ namespace SpawnDev.Hive
                 if (!_broadcastDirty) return;
                 _broadcastDirty = false;
                 _planSeq++;
-                bytes = HiveWire.Encode(new HivePlacementMessage(term, _planSeq, Routable(_currentPlacement)) { StaleSeen = StaleSeen(), SecondsPerRequest = _currentSeconds });
+                bytes = HiveWire.Encode(new HivePlacementMessage(term, _planSeq, Routable(_currentPlacement)) { StaleSeen = StaleSeen(), SecondsPerRequest = _currentSeconds, ReadySeconds = ReadyNow(_currentReady) });
             }
             foreach (var p in online) await SendToAsync(p, HiveWireTypes.Placement, bytes);
         }
@@ -831,11 +856,12 @@ namespace SpawnDev.Hive
                 }
                 _currentPlacement = result.Placement;
                 _currentSeconds = result.SecondsPerRequest;
+                _currentReady = result.ReadySeconds;
                 _retiring = result.Retiring;
                 foreach (var k in _assigned.Keys.Where(k => !(result.Placement.TryGetValue(k.Skill, out var ps) && ps.Contains(k.Peer, StringComparer.Ordinal))).ToList()) _assigned.Remove(k);
                 LastPlan = result;
                 _broadcastDirty = false;
-                placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement)) { StaleSeen = StaleSeen(), SecondsPerRequest = result.SecondsPerRequest };
+                placement = new HivePlacementMessage(term, _planSeq, Routable(result.Placement)) { StaleSeen = StaleSeen(), SecondsPerRequest = result.SecondsPerRequest, ReadySeconds = ReadyNow(result.ReadySeconds) };
             }
             foreach (var (peer, msg) in sends) await SendToAsync(peer, HiveWireTypes.Directive, HiveWire.Encode(msg));
             var bytes = HiveWire.Encode(placement);

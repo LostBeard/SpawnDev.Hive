@@ -521,8 +521,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
         /// <summary>
         /// A requester whose host can serve a skill locally (CanServeLocally) is a router candidate even though the planner placed the
-        /// skill only on A: with a large transfer it routes to itself, with none it routes to the placed peer. Without CanServeLocally it
-        /// only ever routes to A.
+        /// skill only on A. R has nothing on disk, so serving locally costs it the 4 GB download first (120 s at DownloadSecondsPerGB 30,
+        /// the ready term since 0.3.6-local.3; before it, R kept a 50 MB request to save 5 s of transfer and then downloaded 4 GB, Lore's
+        /// two-machine run). So: 2 GB (200 s of transfer at 10 MB/s) stays on R; 50 MB (5 s) and none go to A.
         /// </summary>
         [TestMethod(Timeout = 90_000)]
         public async Task Router_LocalCapableRequester_IsCandidateWhenUnplaced()
@@ -551,8 +552,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 var by = DateTime.UtcNow.AddSeconds(20);
                 while (r.Node.Placement?.Placement.ContainsKey("s1") != true && DateTime.UtcNow < by) await Task.Delay(100);
                 Expect(r.Node.Placement?.Placement.TryGetValue("s1", out var placed) == true && placed.SequenceEqual(new[] { a.Node.SelfId }), "expected s1 placed on A only");
+                using (var huge = await r.Node.PickAsync(skill, 0.1, Guid.NewGuid(), transferBytes: 2_000_000_000))
+                    Expect(huge.PeerId == r.Node.SelfId && huge.Session == null
+                        && huge.Candidates.Single(c => c.IsSelf).ReadySeconds == 4 * new HivePlannerOptions().DownloadSecondsPerGB,
+                        $"a 2 GB request should stay on the capable requester (download 120 s < transfer 200 s): {string.Join("; ", huge.Candidates)}");
                 using (var big = await r.Node.PickAsync(skill, 0.1, Guid.NewGuid(), transferBytes: 50_000_000))
-                    Expect(big.PeerId == r.Node.SelfId && big.Session == null, "a 50 MB request should stay on the capable requester");
+                    Expect(big.PeerId == a.Node.SelfId, $"a 50 MB request should go to A: R would first download 4 GB: {string.Join("; ", big.Candidates)}");
                 using (var small = await r.Node.PickAsync(skill, 0.1, Guid.NewGuid(), transferBytes: 0))
                     Expect(small.PeerId == a.Node.SelfId, "with no transfer the placed peer A should win");
             }

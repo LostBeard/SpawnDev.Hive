@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased (0.3.6-local.2 in the local feed)
+## Unreleased (0.3.6-local.3 in the local feed)
+
+- The router counts the time until a peer holds the skill's models (Lore's first two-machine run, 2026-12-07: neither peer held
+  SD-Turbo, the planner picked the other device anyway, and the request waited behind a cold 650 MB download).
+  - `HivePlan.ReadySeconds`: per placed pair, 0 resident, LoadSecondsPerGB on disk or loading, DownloadSecondsPerGB to download,
+    from the peer's ADVERT (the plan's working state already counts its own Loads as resident: red-check R4 shows 8 s for a
+    peer that must download). Broadcast as placement extension 4, 0 for a pair whose Load the peer has since acknowledged Ready.
+  - This device's ready time comes from its own host state. `HiveRouteEstimate.ReadySeconds`; Estimated = ready + (outstanding
+    + 1) x seconds per request + transfer.
+  - `Router_LocalCapableRequester_IsCandidateWhenUnplaced` restated: a requester with nothing on disk no longer keeps a 50 MB
+    request to save 5 s of transfer at the price of a 4 GB download; a 2 GB request (200 s of transfer) still stays local.
+  - Tests `Planner_ReadySeconds_FromTheAdvert`, the ready cases in `Router_PerPeerSeconds_PickAndEstimate` and the wire test,
+    and the two-member test (A's ready drops to 0 once it holds the model). Red-checked R4-R7. Desktop lane 47/47.
 
 - On SpawnDev.Swarm 0.3.11-local.1 (from 0.3.9): with Swarm 0.3.10's close reasons and 0.3.11's expired-invite fix (a joiner
 with an expired invite gets TokenExpired at once). Member and connector tests 7/7.

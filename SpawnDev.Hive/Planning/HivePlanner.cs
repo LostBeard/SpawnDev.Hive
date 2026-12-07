@@ -142,18 +142,27 @@ namespace SpawnDev.Hive.Planning
             var placed = placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal);
             // The service time each placed pair was planned with, for the routers (rule 3: they pick by it, and show it).
             var seconds = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+            var ready = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
             foreach (var (key, ids) in placed)
             {
                 if (!catalog.TryGetValue(key, out var d)) continue;
                 var perPeer = new Dictionary<string, double>(StringComparer.Ordinal);
-                foreach (var id in ids) if (byId.TryGetValue(id, out var w)) perPeer[id] = SecondsPerRequest(w, d);
+                var readyPeer = new Dictionary<string, double>(StringComparer.Ordinal);
+                foreach (var id in ids)
+                {
+                    if (!byId.TryGetValue(id, out var w)) continue;
+                    perPeer[id] = SecondsPerRequest(w, d);
+                    // From the peer's advert (w.Peer), not the working state, which already counts this plan's own Loads as resident.
+                    readyPeer[id] = ReadySeconds(w.Peer.Resident, w.Peer.Cached, d.Skill, o);
+                }
                 seconds[key] = perPeer;
+                ready[key] = readyPeer;
             }
             return new HivePlan(
                 placed,
                 retiring.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
                 budgets.Concat(unloads).Concat(loads).ToList(), snapshot.PartialView, snapshot.UnseenMembers ?? Array.Empty<string>())
-            { SecondsPerRequest = seconds };
+            { SecondsPerRequest = seconds, ReadySeconds = ready };
         }
 
         // A partial view (HiveSnapshot.PartialView): a share may shrink but never grow above what the host already advertises (its
@@ -230,6 +239,23 @@ namespace SpawnDev.Hive.Planning
                 if (shared > 0) return shared;
             }
             return d.ExpectedSecondsPerRequest / Math.Max(0.01, w.Peer.SpeedFactor);
+        }
+
+        /// <summary>
+        /// Seconds until a peer holding <paramref name="resident"/> and <paramref name="cached"/> has <paramref name="skill"/>'s models in
+        /// memory: 0 for a model resident and Ready, <see cref="HivePlannerOptions.LoadSecondsPerGB"/> for one on disk or still loading,
+        /// <see cref="HivePlannerOptions.DownloadSecondsPerGB"/> for one it must download. The router's ready term (rule 3).
+        /// </summary>
+        public static double ReadySeconds(IReadOnlyList<HiveResidentModel> resident, IReadOnlyCollection<string> cached, HiveSkill skill, HivePlannerOptions o)
+        {
+            double s = 0;
+            foreach (var m in skill.Models)
+            {
+                var r = resident.FirstOrDefault(x => x.Key == m.Key);
+                if (r != null && r.State == HiveModelState.Ready) continue;
+                s += m.Bytes / 1e9 * (r != null || cached.Contains(m.Key) ? o.LoadSecondsPerGB : o.DownloadSecondsPerGB);
+            }
+            return s;
         }
 
         // Estimated completion time of one more request (rule 3, Data's finding B): the WHOLE peer's queue, inflated by the share of

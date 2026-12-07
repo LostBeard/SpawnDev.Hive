@@ -105,9 +105,21 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 {
                     Expect(route.PeerId == a.DeviceId, $"B's request for A's skill went to {route.PeerId[..8]}, not A");
                     var est = route.Candidates.SingleOrDefault(c => c.PeerId == a.DeviceId);
-                    Expect(est != null && Math.Abs(est.SecondsPerRequest - 0.025) < 1e-9 && Math.Abs(route.EstimatedSeconds - 0.025) < 1e-9,
-                        $"the route's estimate for A must be the coordinator's planned 0.1 s / SpeedFactor 4 = 0.025 s: {string.Join("; ", route.Candidates)} est {route.EstimatedSeconds}");
+                    // Ready: A has "s" (1 GB) on disk, so 2 s (LoadSecondsPerGB) until its Load is acknowledged, 0 after.
+                    Expect(est != null && Math.Abs(est.SecondsPerRequest - 0.025) < 1e-9 && (est.ReadySeconds == 0 || Math.Abs(est.ReadySeconds - 2) < 1e-9)
+                        && Math.Abs(route.EstimatedSeconds - (est.ReadySeconds + 0.025)) < 1e-9,
+                        $"the route's estimate for A must be ready (0 or 2 s) + the coordinator's planned 0.1 s / SpeedFactor 4 = 0.025 s: {string.Join("; ", route.Candidates)} est {route.EstimatedSeconds}");
                 }
+                // Once A holds the model the ready term is 0.
+                var readyBy = DateTime.UtcNow.AddSeconds(15);
+                double lastReady = -1;
+                while (DateTime.UtcNow < readyBy)
+                {
+                    using (var r2 = await b.Node.PickAsync(skill, 0.1, Guid.NewGuid())) lastReady = r2.Candidates.Single(c => c.PeerId == a.DeviceId).ReadySeconds;
+                    if (lastReady == 0) break;
+                    await Task.Delay(200);
+                }
+                Expect(lastReady == 0, $"A's ready time did not drop to 0 once it holds the model (last {lastReady} s)");
 
                 Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.Accepted, "A refused registry 3");
                 Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.NotNewer, "A accepted registry 3 twice");

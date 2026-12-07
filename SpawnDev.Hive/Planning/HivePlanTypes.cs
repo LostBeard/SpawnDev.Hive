@@ -121,6 +121,14 @@ namespace SpawnDev.Hive.Planning
         /// Routers weigh their picks with it and report it (<see cref="HiveRoute.Candidates"/>).
         /// </summary>
         public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? SecondsPerRequest { get; init; }
+
+        /// <summary>
+        /// Skill key to (peer id to seconds until ready): for every placed pair, the time to get the skill's models into memory on that
+        /// peer as its advert stood when planned (0 resident; <see cref="HivePlannerOptions.LoadSecondsPerGB"/> on disk or loading;
+        /// <see cref="HivePlannerOptions.DownloadSecondsPerGB"/> not on disk). Routers add it to their estimate
+        /// (<see cref="HiveRouteEstimate.ReadySeconds"/>), so a peer that must first download the weights is not picked as if it held them.
+        /// </summary>
+        public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadySeconds { get; init; }
     }
 
     /// <summary>Planner tuning.</summary>

@@ -115,6 +115,12 @@ namespace SpawnDev.Hive.Wire
         /// (<see cref="HivePlan.SecondsPerRequest"/>; wire extension 3, 0.3.6; null from an older coordinator, which older members skip).
         /// </summary>
         public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? SecondsPerRequest { get; init; }
+
+        /// <summary>
+        /// Skill key to (peer id to seconds until ready): <see cref="HivePlan.ReadySeconds"/>, 0 for a pair whose Load the peer has since
+        /// acknowledged Ready (wire extension 4, 0.3.6-local.3; null from an older coordinator).
+        /// </summary>
+        public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadySeconds { get; init; }
     }
 
     /// <summary>Encodes and decodes the Hive core messages in Swarm's canonical form, each with its own domain tag.</summary>
@@ -309,11 +315,8 @@ namespace SpawnDev.Hive.Wire
             var ext = new List<CanonicalExtension>();
             if (p.StaleSeen != null)
                 ext.AddRange(StaleExtensions(p.StaleSeen) ?? new[] { new CanonicalExtension(1, new CanonicalWriter().List(Array.Empty<HiveStalePair>(), (w, s) => { }).ToArray()) });
-            if (p.SecondsPerRequest is { Count: > 0 } seconds)
-                ext.Add(new CanonicalExtension(3, new CanonicalWriter()
-                    .List(seconds.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key)
-                        .List(e.Value.OrderBy(v => v.Key, StringComparer.Ordinal).ToList(), (w2, v) => w2.String(v.Key).I64(Micro(v.Value))))
-                    .ToArray()));
+            if (p.SecondsPerRequest is { Count: > 0 } seconds) ext.Add(new CanonicalExtension(3, EncodePairSeconds(seconds)));
+            if (p.ReadySeconds is { Count: > 0 } ready) ext.Add(new CanonicalExtension(4, EncodePairSeconds(ready)));
             return new CanonicalWriter().Tag(PlacementTag)
                 .U64(p.Term).U64(p.PlanSeq)
                 .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
@@ -321,12 +324,17 @@ namespace SpawnDev.Hive.Wire
                 .ToArray();
         }
 
-        // Extension 3 of a placement: skill key to (peer id to seconds per request), in microseconds.
-        private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadSeconds(IReadOnlyList<CanonicalExtension> ext)
+        // Extensions 3 and 4 of a placement: skill key to (peer id to seconds), in microseconds, both levels sorted by key.
+        private static byte[] EncodePairSeconds(IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>> map) => new CanonicalWriter()
+            .List(map.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key)
+                .List(e.Value.OrderBy(v => v.Key, StringComparer.Ordinal).ToList(), (w2, v) => w2.String(v.Key).I64(Micro(v.Value))))
+            .ToArray();
+
+        private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadSeconds(IReadOnlyList<CanonicalExtension> ext, ushort tag = 3)
         {
             foreach (var e in ext)
             {
-                if (e.Tag != 3) continue;
+                if (e.Tag != tag) continue;
                 var er = new CanonicalReader(e.Value);
                 var entries = er.List(x => (Key: x.String(), Peers: x.List(y => (Id: y.String(), Seconds: FromMicro(y.I64())))));
                 er.End();
@@ -352,11 +360,12 @@ namespace SpawnDev.Hive.Wire
             var ext = r.Extensions();
             var staleSeen = ReadStale(ext);
             var seconds = ReadSeconds(ext);
+            var ready = ReadSeconds(ext, 4);
             r.End();
             var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (k, v) in entries)
                 if (!map.TryAdd(k, v)) throw new CanonicalFormatException($"Skill '{k}' appears twice in a placement.");
-            return new HivePlacementMessage(term, seq, map) { StaleSeen = staleSeen, SecondsPerRequest = seconds };
+            return new HivePlacementMessage(term, seq, map) { StaleSeen = staleSeen, SecondsPerRequest = seconds, ReadySeconds = ready };
         }
 
         /// <summary>Encodes an advert request.</summary>
