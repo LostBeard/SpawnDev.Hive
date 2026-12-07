@@ -109,6 +109,12 @@ namespace SpawnDev.Hive.Wire
         /// the report (and broadcast after it) cannot send the request straight back to the refusing peer.
         /// </summary>
         public IReadOnlyList<HiveStalePair>? StaleSeen { get; init; }
+
+        /// <summary>
+        /// Skill key to (peer id to seconds per request): the service time the coordinator planned each placed pair with
+        /// (<see cref="HivePlan.SecondsPerRequest"/>; wire extension 3, 0.3.6; null from an older coordinator, which older members skip).
+        /// </summary>
+        public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? SecondsPerRequest { get; init; }
     }
 
     /// <summary>Encodes and decodes the Hive core messages in Swarm's canonical form, each with its own domain tag.</summary>
@@ -298,11 +304,44 @@ namespace SpawnDev.Hive.Wire
         }
 
         /// <summary>Encodes a placement.</summary>
-        public static byte[] Encode(HivePlacementMessage p) => new CanonicalWriter().Tag(PlacementTag)
-            .U64(p.Term).U64(p.PlanSeq)
-            .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
-            .Extensions(p.StaleSeen == null ? null : StaleExtensions(p.StaleSeen) ?? new[] { new CanonicalExtension(1, new CanonicalWriter().List(Array.Empty<HiveStalePair>(), (w, s) => { }).ToArray()) })
-            .ToArray();
+        public static byte[] Encode(HivePlacementMessage p)
+        {
+            var ext = new List<CanonicalExtension>();
+            if (p.StaleSeen != null)
+                ext.AddRange(StaleExtensions(p.StaleSeen) ?? new[] { new CanonicalExtension(1, new CanonicalWriter().List(Array.Empty<HiveStalePair>(), (w, s) => { }).ToArray()) });
+            if (p.SecondsPerRequest is { Count: > 0 } seconds)
+                ext.Add(new CanonicalExtension(3, new CanonicalWriter()
+                    .List(seconds.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key)
+                        .List(e.Value.OrderBy(v => v.Key, StringComparer.Ordinal).ToList(), (w2, v) => w2.String(v.Key).I64(Micro(v.Value))))
+                    .ToArray()));
+            return new CanonicalWriter().Tag(PlacementTag)
+                .U64(p.Term).U64(p.PlanSeq)
+                .List(p.Placement.OrderBy(e => e.Key, StringComparer.Ordinal).ToList(), (w, e) => w.String(e.Key).List(e.Value, (w2, id) => w2.String(id)))
+                .Extensions(ext.Count == 0 ? null : ext)
+                .ToArray();
+        }
+
+        // Extension 3 of a placement: skill key to (peer id to seconds per request), in microseconds.
+        private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadSeconds(IReadOnlyList<CanonicalExtension> ext)
+        {
+            foreach (var e in ext)
+            {
+                if (e.Tag != 3) continue;
+                var er = new CanonicalReader(e.Value);
+                var entries = er.List(x => (Key: x.String(), Peers: x.List(y => (Id: y.String(), Seconds: FromMicro(y.I64())))));
+                er.End();
+                var map = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+                foreach (var (key, peers) in entries)
+                {
+                    var perPeer = new Dictionary<string, double>(StringComparer.Ordinal);
+                    foreach (var (id, s) in peers)
+                        if (!perPeer.TryAdd(id, s)) throw new CanonicalFormatException($"Peer '{id}' appears twice for skill '{key}' in a placement's timing.");
+                    if (!map.TryAdd(key, perPeer)) throw new CanonicalFormatException($"Skill '{key}' appears twice in a placement's timing.");
+                }
+                return map;
+            }
+            return null;
+        }
 
         /// <summary>Decodes a placement.</summary>
         public static HivePlacementMessage DecodePlacement(ReadOnlyMemory<byte> data)
@@ -310,12 +349,14 @@ namespace SpawnDev.Hive.Wire
             var r = Reader(data, PlacementTag);
             var term = r.U64(); var seq = r.U64();
             var entries = r.List(r2 => (Key: r2.String(), Peers: (IReadOnlyList<string>)r2.List(r3 => r3.String())));
-            var staleSeen = ReadStale(r.Extensions());
+            var ext = r.Extensions();
+            var staleSeen = ReadStale(ext);
+            var seconds = ReadSeconds(ext);
             r.End();
             var map = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach (var (k, v) in entries)
                 if (!map.TryAdd(k, v)) throw new CanonicalFormatException($"Skill '{k}' appears twice in a placement.");
-            return new HivePlacementMessage(term, seq, map) { StaleSeen = staleSeen };
+            return new HivePlacementMessage(term, seq, map) { StaleSeen = staleSeen, SecondsPerRequest = seconds };
         }
 
         /// <summary>Encodes an advert request.</summary>

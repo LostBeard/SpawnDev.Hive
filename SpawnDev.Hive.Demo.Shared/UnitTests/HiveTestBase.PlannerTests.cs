@@ -32,6 +32,25 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
         private static IReadOnlyList<string> On(HivePlan plan, string skill) => plan.Placement.TryGetValue(skill, out var p) ? p : Array.Empty<string>();
 
+        /// <summary>
+        /// 0.3.6: the plan carries the seconds per request it planned each placed pair with: a peer's measured time for the skill, else
+        /// the demand's expected time over its SpeedFactor. Routers pick and report by it.
+        /// </summary>
+        [TestMethod]
+        public void Planner_SecondsPerRequest_PerPlacedPair()
+        {
+            var chat = Skill("chat");
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[]
+            {
+                Peer("fast", resident: new[] { Res("chat") }, measured: new Dictionary<string, double> { ["chat"] = 0.5 }),
+                Peer("slow", resident: new[] { Res("chat") }, speed: 0.25),
+            }, new[] { Want(chat, rps: 5, secs: 2) }));
+            Expect(On(plan, "chat").Contains("fast") && On(plan, "chat").Contains("slow"), $"expected chat on both: {Show(plan)}");
+            var s = plan.SecondsPerRequest?["chat"];
+            Expect(s != null && s.Count == 2 && s["fast"] == 0.5 && s["slow"] == 8,
+                $"planned seconds: fast measured 0.5, slow 2 / 0.25 = 8: {(s == null ? "none" : string.Join(", ", s))}");
+        }
+
         /// <summary>A peer that already holds the model gets the skill, and no load is sent.</summary>
         [TestMethod]
         public void Planner_ResidentPeer_ChosenWithoutLoad()

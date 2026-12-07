@@ -73,6 +73,21 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(echo2.StaleSeen != null && echo2.StaleSeen.SequenceEqual(echo.StaleSeen!), "StaleSeen did not round-trip");
             var empty = HiveWire.DecodePlacement(HiveWire.Encode(echo with { StaleSeen = Array.Empty<HiveStalePair>() }));
             Expect(empty.StaleSeen != null && empty.StaleSeen.Count == 0, "an empty StaleSeen decoded as absent");
+            // 0.3.6: the planned seconds per request per placed pair (extension 3), alone and after StaleSeen's extensions 1 and 2.
+            Expect(placement.SecondsPerRequest == null, "a placement without timing decoded some (it must stay null: an older coordinator)");
+            var timing = new Dictionary<string, IReadOnlyDictionary<string, double>>
+            {
+                ["b"] = new Dictionary<string, double> { ["p2"] = 8.25, ["p1"] = 30.5 },
+                ["a"] = new Dictionary<string, double> { ["p3"] = 0.000001 },
+            };
+            foreach (var stale in new IReadOnlyList<HiveStalePair>?[] { null, new[] { new HiveStalePair("p2", "a") { ReportId = 9 } } })
+            {
+                var timed = HiveWire.DecodePlacement(HiveWire.Encode(new HivePlacementMessage(6, 1, new Dictionary<string, IReadOnlyList<string>> { ["b"] = new[] { "p2", "p1" }, ["a"] = new[] { "p3" } })
+                    { StaleSeen = stale, SecondsPerRequest = timing }));
+                Expect(timed.SecondsPerRequest is { } got && got.Count == 2 && got["b"]["p2"] == 8.25 && got["b"]["p1"] == 30.5 && got["a"]["p3"] == 0.000001,
+                    $"placement timing did not round-trip (StaleSeen {(stale == null ? "absent" : "present")})");
+                Expect(stale == null ? timed.StaleSeen == null : timed.StaleSeen!.SequenceEqual(stale), "StaleSeen changed beside timing");
+            }
 
             Expect(HiveWire.DecodeAdvertRequest(HiveWire.EncodeAdvertRequest(11)) == 11, "advert request");
         }
@@ -172,6 +187,27 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(HiveNode.ChooseRoute(new[] { slow, fast }, 1.0, 10_000_000) == "fast", "the faster link wins");
             Expect(HiveNode.ChooseRoute(new[] { C("a", false, 0, 1e7), C("b", false, 0, 1e7) }, 1.0, 1000) == "a", "a tie keeps placement order");
             Expect(HiveNode.ChooseRoute(Array.Empty<HiveNode.RouteCandidate>(), 1.0, 0) == null, "no candidates");
+        }
+
+        /// <summary>
+        /// 0.3.6: the router weighs each peer's own seconds per request (the coordinator's planned time, or this device's measured
+        /// time) and reports the estimate behind its pick. Lore's case: this device ~30 s, a desktop ~8 s plus 2 s of transfer.
+        /// </summary>
+        [TestMethod]
+        public void Router_PerPeerSeconds_PickAndEstimate()
+        {
+            var here = new HiveNode.RouteCandidate("me", true, 0, 0, 30);
+            var desktop = new HiveNode.RouteCandidate("desk", false, 0, 10_000_000, 8);
+            var est = HiveNode.EstimateRoutes(new[] { here, desktop }, 5, 20_000_000);
+            Expect(est.Count == 2 && est[0].PeerId == "me" && est[0].EstimatedSeconds == 30 && est[0].TransferSeconds == 0,
+                $"this device: 30 s, no transfer: {string.Join("; ", est)}");
+            Expect(est[1].SecondsPerRequest == 8 && est[1].TransferSeconds == 2 && est[1].EstimatedSeconds == 10, $"desktop: 8 s + 2 s transfer: {string.Join("; ", est)}");
+            Expect(HiveNode.ChooseRoute(new[] { here, desktop }, 5, 20_000_000) == "desk", "the faster desktop wins despite the transfer");
+            // Its queue counts: with 3 already outstanding there the desktop costs 4 x 8 + 2 = 34 s, more than 30 s here.
+            Expect(HiveNode.ChooseRoute(new[] { here, desktop with { Outstanding = 3 } }, 5, 20_000_000) == "me", "a busy desktop loses to this device");
+            // A peer without a known time falls back to the caller's expected seconds.
+            var unknown = HiveNode.EstimateRoutes(new[] { new HiveNode.RouteCandidate("x", false, 1, 1e9) }, 5, 0);
+            Expect(unknown[0].SecondsPerRequest == 5 && unknown[0].EstimatedSeconds == 10, $"unknown peer: 2 x 5 s: {string.Join("; ", unknown)}");
         }
 
         private static int FindSubsequence(byte[] hay, byte[] needle)

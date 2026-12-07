@@ -71,22 +71,30 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             var keptA = new List<ulong>();
             var keptB = new List<ulong>();
             Task Keep(List<ulong> into, byte[] wire) { lock (into) into.Add(SwarmRegistry.FromWire(wire).Seq); return Task.CompletedTask; }
-            var hostA = new HiveTestHost("test", 8 * GBx, new[] { "s" }, TimeSpan.FromMilliseconds(100));
+            // SpeedFactor 4: A's planned time for "s" is B's expected 0.1 s / 4 = 0.025 s, which differs from the 0.1 s the router falls
+            // back to, so the route's estimate shows the coordinator's planned time reached B over the wire (placement extension 3).
+            var hostA = new HiveTestHost("test", 8 * GBx, new[] { "s" }, TimeSpan.FromMilliseconds(100)) { SpeedFactor = 4 };
             var nodeOptions = new HiveNodeOptions
             {
                 AdvertInterval = TimeSpan.FromSeconds(1), DemandInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromSeconds(1),
                 AdvertWait = TimeSpan.FromSeconds(1), RetryAfter = TimeSpan.FromSeconds(5), PickTimeout = TimeSpan.FromSeconds(25),
             };
             HiveMember? a = null, b = null;
+            // (count raised, Sessions read in the handler): SessionsChanged must fire AFTER the set changes, so the two agree.
+            var changedA = new List<(int Raised, int Read)>();
             try
             {
                 a = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(2), TrackerUrl), hostA,
                     new HiveMemberOptions { Node = nodeOptions, ConfigureSocket = TrackerSocketOptions, KeepRegistry = w => Keep(keptA, w) });
+                var memberA = a;
+                a.SessionsChanged += n => { lock (changedA) changedA.Add((n, memberA.Sessions)); };
                 b = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[1], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
                     new HiveMemberOptions { Node = nodeOptions, ConfigureSocket = TrackerSocketOptions, KeepRegistry = w => Keep(keptB, w) });
                 var by = DateTime.UtcNow.AddSeconds(60);
                 while ((a.Sessions < 1 || b.Sessions < 1) && DateTime.UtcNow < by) await Task.Delay(200);
                 Expect(a.Sessions >= 1 && b.Sessions >= 1, $"the two members did not meet through the tracker within 60 s (A {a.Sessions}, B {b.Sessions})");
+                lock (changedA) Expect(changedA.Count > 0 && changedA.All(c => c.Raised == c.Read) && changedA[^1].Raised == a.Sessions,
+                    $"A's SessionsChanged must fire after the session set changes, with the count Sessions then reads: [{string.Join(",", changedA)}], Sessions {a.Sessions}");
 
                 by = DateTime.UtcNow.AddSeconds(10);
                 while (DateTime.UtcNow < by) { lock (keptB) if (keptB.Contains(2)) break; await Task.Delay(100); }
@@ -94,7 +102,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
                 var skill = new HiveSkill("s", new[] { new HiveModel("s", 1 * GBx) });
                 using (var route = await b.Node.PickAsync(skill, 0.1, Guid.NewGuid()))
+                {
                     Expect(route.PeerId == a.DeviceId, $"B's request for A's skill went to {route.PeerId[..8]}, not A");
+                    var est = route.Candidates.SingleOrDefault(c => c.PeerId == a.DeviceId);
+                    Expect(est != null && Math.Abs(est.SecondsPerRequest - 0.025) < 1e-9 && Math.Abs(route.EstimatedSeconds - 0.025) < 1e-9,
+                        $"the route's estimate for A must be the coordinator's planned 0.1 s / SpeedFactor 4 = 0.025 s: {string.Join("; ", route.Candidates)} est {route.EstimatedSeconds}");
+                }
 
                 Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.Accepted, "A refused registry 3");
                 Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.NotNewer, "A accepted registry 3 twice");
@@ -102,6 +115,12 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 while (DateTime.UtcNow < by) { lock (keptA) if (keptA.Count > 0) break; await Task.Delay(50); }
                 await Task.Delay(300);
                 lock (keptA) Expect(keptA.SequenceEqual(new ulong[] { 3 }), $"A kept [{string.Join(",", keptA)}]: only registry 3 (its starting 2 is already kept; 3 once)");
+
+                // B leaves: A's session closes and SessionsChanged reports it, after the set changed.
+                await b.DisposeAsync(); b = null;
+                by = DateTime.UtcNow.AddSeconds(30);
+                while (DateTime.UtcNow < by) { lock (changedA) if (changedA[^1].Raised == 0) break; await Task.Delay(100); }
+                lock (changedA) Expect(changedA[^1] == (0, 0), $"A's SessionsChanged did not report 0 within 30 s of B leaving: [{string.Join(",", changedA)}]");
             }
             finally
             {

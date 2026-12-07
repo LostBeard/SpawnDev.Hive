@@ -135,6 +135,14 @@ namespace SpawnDev.Hive.Membership
         /// <summary>How many members this device has an open session with.</summary>
         public int Sessions { get { lock (_sessions) return _sessions.Count(s => !s.Closed.IsCompleted); } }
 
+        /// <summary>
+        /// Raised AFTER a session is added (it opened) or removed (it closed), with the open count then (the same value
+        /// <see cref="Sessions"/> returns). <see cref="HiveMemberOptions.OnSession"/> runs before the session is added, so reading
+        /// <see cref="Sessions"/> there still gives the old count; use this for "N connected" displays. Raised off any lock, on the
+        /// thread that opened or closed the session.
+        /// </summary>
+        public event Action<int>? SessionsChanged;
+
         /// <summary>Raised when <see cref="HiveMemberOptions.KeepRegistry"/> throws (the registry is still adopted in memory).</summary>
         public event Action<Exception>? KeepRegistryFailed;
 
@@ -226,8 +234,13 @@ namespace SpawnDev.Hive.Membership
                     node.Attach(session);
                     o.OnSession?.Invoke(session);
                     lock (member!._sessions) member._sessions.Add(session);
-                    _ = session.Closed.ContinueWith(_ => { lock (member._sessions) member._sessions.Remove(session); }, TaskScheduler.Default);
+                    _ = session.Closed.ContinueWith(_ =>
+                    {
+                        lock (member._sessions) member._sessions.Remove(session);
+                        member.SessionsChanged?.Invoke(member.Sessions);
+                    }, TaskScheduler.Default);
                     session.Start();
+                    member.SessionsChanged?.Invoke(member.Sessions);
                     return Task.CompletedTask;
                 },
             };

@@ -26,6 +26,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         private readonly TimeSpan _loadTime;
 
         /// <summary>Creates the host.</summary>
+        /// <summary>The SpeedFactor this host advertises (1.0 by default).</summary>
+        public double SpeedFactor { get; set; } = 1.0;
+
         public HiveTestHost(string backend, long budgetBytes, IEnumerable<string> cached, TimeSpan loadTime)
         {
             Backend = backend; BudgetBytes = budgetBytes; Cached = cached.ToList(); _loadTime = loadTime;
@@ -99,7 +102,7 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             lock (_gate)
                 return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
                     _resident.Where(_ => !HideResident).Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
-                    Cached.ToList(), _queue, new Dictionary<string, double>(_measured), 1.0, true, Array.Empty<string>(),
+                    Cached.ToList(), _queue, new Dictionary<string, double>(_measured), SpeedFactor, true, Array.Empty<string>(),
                     DeviceId, DeviceTotalBytes, -1, SupportsSetBudget));
         }
 

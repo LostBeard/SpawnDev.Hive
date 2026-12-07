@@ -113,7 +113,15 @@ namespace SpawnDev.Hive.Planning
     /// <param name="UnseenMembers">The snapshot's unseen members. Non-empty with PartialView false means the grace ran out with them
     /// still unseen, and shares may have grown without them.</param>
     public sealed record HivePlan(IReadOnlyDictionary<string, IReadOnlyList<string>> Placement, IReadOnlyDictionary<string, IReadOnlyList<string>> Retiring,
-        IReadOnlyList<HiveDirective> Directives, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null);
+        IReadOnlyList<HiveDirective> Directives, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null)
+    {
+        /// <summary>
+        /// Skill key to (peer id to seconds per request) for every placed pair: the service time the planner used for that peer
+        /// (its measured time for the skill, else a same-device host's, else the demand's expected time over its SpeedFactor).
+        /// Routers weigh their picks with it and report it (<see cref="HiveRoute.Candidates"/>).
+        /// </summary>
+        public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? SecondsPerRequest { get; init; }
+    }
 
     /// <summary>Planner tuning.</summary>
     public sealed class HivePlannerOptions

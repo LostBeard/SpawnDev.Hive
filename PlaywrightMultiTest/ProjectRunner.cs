@@ -7,6 +7,9 @@ namespace PlaywrightMultiTest
 {
     public class ProjectRunner
     {
+        // PMT_SKIP_BROWSER=1: the static server (and its test tracker) started without the browser lane.
+        private StaticFileServer? _serverOnly;
+
         public static ProjectRunner Instance => GetRunner().GetAwaiter().GetResult()!;
         private static Task<ProjectRunner>? _projectRunner;
         public List<TestableProject> TestableProjects { get; } = new List<TestableProject>();
@@ -155,8 +158,25 @@ namespace PlaywrightMultiTest
             var projects = ProjectDiscovery.GetWorkspaceRoot();
             LogStatus($"Found {projects.Count()} projects");
             // add tests to _tests list based on the projects found. You can use the ProjectDetails to determine what kind of project it is and how to get the tests from it. For example, if it's a Blazor WASM project, you might want to start a Playwright instance and navigate to the app to get the tests. If it's a console app, you might want to run the exe with a specific argument to get the tests.
+            // PMT_SKIP_BROWSER=1: skip the browser lane entirely (no WASM publish, no Chrome). For desktop-only scoped runs while another agent holds the GPU / browser; the default run still covers every lane.
+            bool skipBrowser = Environment.GetEnvironmentVariable("PMT_SKIP_BROWSER") == "1";
+            if (skipBrowser) LogStatus("PMT_SKIP_BROWSER=1: browser lane skipped (no WASM publish, no Chrome).");
             foreach (var project in projects)
             {
+                if (project.AppProjectType == ProjectType.BlazorWasm && skipBrowser)
+                {
+                    // The test tracker lives in the static server, and desktop tests reach it through TEST_SERVER_URL: start it
+                    // without the WASM publish or Chrome (an empty root when the app was never published).
+                    var root = Directory.Exists(project.WwwRoot) ? project.WwwRoot
+                        : Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "pmt-hive-empty-wwwroot")).FullName;
+                    var serverUrl = "https://localhost:5586/";
+                    _serverOnly = new StaticFileServer(root, serverUrl);
+                    _serverOnly.Start();
+                    Environment.SetEnvironmentVariable("TEST_SERVER_URL", serverUrl);
+                    Environment.SetEnvironmentVariable("TEST_SERVER_CERT_SHA256", _serverOnly.CertSha256);
+                    LogStatus($"Skipping {project.Name} (PMT_SKIP_BROWSER=1); its server and tracker run at {serverUrl}.");
+                    continue;
+                }
                 if (project.AppProjectType == ProjectType.BlazorWasm)
                 {
                     var testableProject = new TestableBlazorWasm
@@ -517,6 +537,7 @@ namespace PlaywrightMultiTest
         public async Task Shutdown()
         {
             Debug.WriteLine("Shutdown()");
+            try { if (_serverOnly != null) await _serverOnly.Stop().ConfigureAwait(false); } catch { }
             foreach (var testableProject in TestableProjects)
             {
                 if (testableProject is TestableBlazorWasm blazorProj)

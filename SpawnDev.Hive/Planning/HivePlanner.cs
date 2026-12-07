@@ -139,10 +139,21 @@ namespace SpawnDev.Hive.Planning
                 }
             }
 
+            var placed = placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal);
+            // The service time each placed pair was planned with, for the routers (rule 3: they pick by it, and show it).
+            var seconds = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+            foreach (var (key, ids) in placed)
+            {
+                if (!catalog.TryGetValue(key, out var d)) continue;
+                var perPeer = new Dictionary<string, double>(StringComparer.Ordinal);
+                foreach (var id in ids) if (byId.TryGetValue(id, out var w)) perPeer[id] = SecondsPerRequest(w, d);
+                seconds[key] = perPeer;
+            }
             return new HivePlan(
-                placement.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
+                placed,
                 retiring.ToDictionary(p => p.Key, p => (IReadOnlyList<string>)p.Value, StringComparer.Ordinal),
-                budgets.Concat(unloads).Concat(loads).ToList(), snapshot.PartialView, snapshot.UnseenMembers ?? Array.Empty<string>());
+                budgets.Concat(unloads).Concat(loads).ToList(), snapshot.PartialView, snapshot.UnseenMembers ?? Array.Empty<string>())
+            { SecondsPerRequest = seconds };
         }
 
         // A partial view (HiveSnapshot.PartialView): a share may shrink but never grow above what the host already advertises (its

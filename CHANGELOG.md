@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased (0.3.6-local.1 in the local feed)
+
+Asked for by Lore (SpawnGen's Hive panel).
+
+- `HiveMember.SessionsChanged(int)`: raised AFTER a session is added or removed, with the open count then (what `Sessions`
+  reads). `HiveMemberOptions.OnSession` runs before the add, so a "N connected" display reading `Sessions` there showed the old
+  count. Test `Member_TwoMembers_RouteAndKeepNewerRegistries` (raised on open, 0 after the peer leaves), red without the raise.
+- Routing by each peer's own speed, and the estimate behind the pick:
+  - `HivePlan.SecondsPerRequest`: the service time the planner used for every placed (skill, peer) pair (measured, else a
+    same-device host's, else expected / SpeedFactor). The coordinator broadcasts it in the placement as wire extension 3
+    (`HivePlacementMessage.SecondsPerRequest`; older members skip it, older coordinators send none).
+  - The router weighs each candidate's own seconds per request (remote: the planned time; this device: its measured time, else
+    expected / SpeedFactor) instead of the caller's single expected time for every peer. Faster peers now win more often,
+    matching the planner's rule 3. Unknown peers fall back to the caller's expected time.
+  - `HiveRoute.EstimatedSeconds` and `HiveRoute.Candidates` (`HiveRouteEstimate`: peer, is-self, seconds per request,
+    outstanding, transfer seconds, total), for "desktop ~8 s vs ~30 s here" displays.
+  - Tests: `Router_PerPeerSeconds_PickAndEstimate`, `Planner_SecondsPerRequest_PerPlacedPair`, placement timing round-trip in
+    `Wire_EveryMessage_RoundTrips`, and the two-member test checks B's route shows A's planned 0.025 s (0.1 s / SpeedFactor 4)
+    over the wire. Each red-checked.
+- PlaywrightMultiTest: `PMT_SKIP_BROWSER=1` runs the desktop lane alone; the static server and its test tracker still start.
+
 ## 0.3.5 (2026-12-02)
 
 On SpawnDev.Swarm 0.3.9.
