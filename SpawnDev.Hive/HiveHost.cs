@@ -10,7 +10,8 @@ namespace SpawnDev.Hive
     /// <param name="Cached">Keys of models on its disk or OPFS.</param>
     /// <param name="QueueDepth">Requests queued plus active on the whole peer.</param>
     /// <param name="MeasuredSecondsPerRequest">Measured seconds per request, by skill key.</param>
-    /// <param name="SpeedFactor">Relative speed until telemetry exists.</param>
+    /// <param name="SpeedFactor">Speed relative to a reference device (1.0) for skills without a measured time: such a skill is estimated
+    /// at the demand's expected seconds (reference-device seconds) / SpeedFactor.</param>
     /// <param name="PluggedIn">Mains power.</param>
     /// <param name="FailedSkills">Skills whose last load failed.</param>
     /// <param name="DeviceId">The physical device this host's models live on (stable per machine and accelerator, e.g. a hash of the

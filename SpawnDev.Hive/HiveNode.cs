@@ -393,6 +393,10 @@ namespace SpawnDev.Hive
         /// <paramref name="transferBytes"/> (its data in and out) against this node's measured link speed to each placed peer, with this device
         /// costing no transfer (Lore's offload rule 3: remote completion plus transfer must beat local). Report measured transfers with
         /// <see cref="ReportTransfer"/>; until then a peer is assumed at <see cref="HiveNodeOptions.DefaultBytesPerSecond"/>.
+        /// <para><paramref name="expectedSecondsPerRequest"/> is in REFERENCE-device seconds (a device with SpeedFactor 1.0): a peer
+        /// without a measured time for the skill is estimated at expected / its SpeedFactor, by the planner and by this router alike.
+        /// Nothing divides by the requester's own factor, so a device that measured its own time passes measured x its SpeedFactor.
+        /// A peer's measured time for the skill (<see cref="HiveHostState.MeasuredSecondsPerRequest"/>) always wins over the factor.</para>
         /// </summary>
         public async Task<HiveRoute> PickAsync(HiveSkill skill, double expectedSecondsPerRequest, Guid requestId, long transferBytes, IReadOnlyCollection<string>? exclude = null, CancellationToken cancellationToken = default)
         {
