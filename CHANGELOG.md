@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (0.3.6-local.1 in the local feed)
+## Unreleased (0.3.6-local.2 in the local feed)
+
+- On SpawnDev.Swarm 0.3.11-local.1 (from 0.3.9): with Swarm 0.3.10's close reasons and 0.3.11's expired-invite fix (a joiner
+with an expired invite gets TokenExpired at once). Member and connector tests 7/7.
 
 Asked for by Lore (SpawnGen's Hive panel).
 

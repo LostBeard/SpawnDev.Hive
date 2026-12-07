@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>0.3.6-local.1</Version>
+		<Version>0.3.6-local.2</Version>
 		<PackageId>SpawnDev.Hive</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
@@ -18,7 +18,7 @@
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.3.9" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.3.11-local.1" />
 	</ItemGroup>
 
 	<ItemGroup>
