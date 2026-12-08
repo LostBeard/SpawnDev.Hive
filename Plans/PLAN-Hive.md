@@ -2,7 +2,7 @@
 
 **Authors:** TJ (Captain) + Seven
 **Date:** 2026-11-29
-**Status (2026-12-02, Seven):** RELEASED, **0.3.5 on nuget.org** (on SpawnDev.Swarm 0.3.9). Gate 88/0, both lanes.
+**Status (2026-12-08, Seven):** RELEASED, **0.3.6 on nuget.org** (on SpawnDev.Swarm 0.3.11). Gate 94/0, both lanes.
 - **Milestones:**
   - M0: Swarm is built and released. The P2P re-point did not happen: SpawnDev.ILGPU.P2P was deprecated on nuget.org instead (Data, 2026-11-30); re-pointing it is Data's call.
   - M1 (two-peer chat, Data's SpawnDev.AI) is done.

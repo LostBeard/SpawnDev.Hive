@@ -4,11 +4,11 @@ A hive of trusted devices (browser tabs and desktop apps joined over WebRTC) whe
 
 [![NuGet](https://img.shields.io/nuget/v/SpawnDev.Hive.svg)](https://www.nuget.org/packages/SpawnDev.Hive)
 
-**Status:** released and in use (0.3.5 on nuget.org, 2026-12-02, on SpawnDev.Swarm 0.3.9). Milestone M2, the planner with real models, is proven across three machines: two CUDA GPUs and one OpenCL GPU, with mid-stream failover and no over-commit of a shared device (2026-12-01). Consumers in production:
+**Status:** released and in use (0.3.6 on nuget.org, 2026-12-08, on SpawnDev.Swarm 0.3.11). Milestone M2, the planner with real models, is proven across three machines: two CUDA GPUs and one OpenCL GPU, with mid-stream failover and no over-commit of a shared device (2026-12-01). Consumers in production:
 - **SpawnDev.AI:** desktop and browser hive members; the browser member's compute runs in a SharedWorker.
 - **SpawnGen:** desktop app and browser Studio.
 
-Every release passes the full PlaywrightMultiTest gate in both lanes (88 tests as of 0.3.5), and SpawnGen's hive tests against a prerelease. Design, milestones and status: [Plans/PLAN-Hive.md](Plans/PLAN-Hive.md). Release history: [CHANGELOG.md](CHANGELOG.md).
+Every release passes the full PlaywrightMultiTest gate in both lanes (94 tests as of 0.3.6), and SpawnGen's hive tests against a prerelease. Design, milestones and status: [Plans/PLAN-Hive.md](Plans/PLAN-Hive.md). Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## How it fits
 

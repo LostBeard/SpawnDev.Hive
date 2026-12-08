@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (0.3.6-local.3 in the local feed)
+## 0.3.6 (2026-12-08)
+
+Prerelease check (Lore, SpawnGen big-clips 9ab9ccf on 0.3.6-local.3 + Swarm 0.3.11-local.1, same code as this release): SpawnGen.Hive.Tests
+30/30, ServerHiveTests 4/4, the two-browser Hive drives and a two-machine run (pairing, counts, a slice to the other machine and back).
 
 - The router counts the time until a peer holds the skill's models (Lore's first two-machine run, 2026-12-07: neither peer held
   SD-Turbo, the planner picked the other device anyway, and the request waited behind a cold 650 MB download).
@@ -14,7 +17,7 @@
   - Tests `Planner_ReadySeconds_FromTheAdvert`, the ready cases in `Router_PerPeerSeconds_PickAndEstimate` and the wire test,
     and the two-member test (A's ready drops to 0 once it holds the model). Red-checked R4-R7. Desktop lane 47/47.
 
-- On SpawnDev.Swarm 0.3.11-local.1 (from 0.3.9): with Swarm 0.3.10's close reasons and 0.3.11's expired-invite fix (a joiner
+- On SpawnDev.Swarm 0.3.11 (from 0.3.9): with Swarm 0.3.10's close reasons and 0.3.11's expired-invite fix (a joiner
 with an expired invite gets TokenExpired at once). Member and connector tests 7/7.
 
 Asked for by Lore (SpawnGen's Hive panel).
