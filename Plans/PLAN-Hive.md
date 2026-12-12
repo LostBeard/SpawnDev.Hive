@@ -12,6 +12,7 @@
 - **Consumers:** SpawnDev.AI has a desktop host, plus a browser member whose compute is in a SharedWorker (SpawnDevAiWorkerHiveHost, BrowserHiveMember, Data). SpawnGen has its desktop app and browser Studio (HiveSliceMember, Lore).
 
 **Where to pick up (fresh session):**
+- **Next release (Lore, 2026-12-09):** on the next Swarm (moving to SpawnDev.RTC 2.5.15) and RTC.Server 2.5.15 in PlaywrightMultiTest, so SpawnGen can drop its direct RTC 2.5.15 reference. Batch with the next Hive work.
 - Nothing of Seven's is blocked in Hive. The next milestones (M3, M5, M6) wait on others' library work: ML (Tuvok) and WebTorrent private swarms (Tuvok).
 - Before ANY Hive release, run SpawnGen's hive tests (ServerHiveTests and SpawnGen.Hive.Tests) on a local prerelease: a scratch clone of SpawnGen pointed at a scratch feed with `-p:Version=X-dbgN`. 0.2.6 once broke SpawnGen for four releases while Hive's own gate stayed green.
 - **The 3-machine M2 harness is Data's:** SpawnDev.AI.Hive.Gate (`hive-peer`, `hive-m2-remote`; README-multi-machine.md).
