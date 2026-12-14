@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.7 (2026-12-13)
+
+- Security: SpawnDev.Swarm 0.3.11 -> 0.3.12, which moves SpawnDev.RTC 2.5.12 -> 2.5.16. RTC up to 2.5.15 referenced
+  `Microsoft.AspNetCore.Components.Web` 10.0.2, whose `Microsoft.Extensions.Validation` 10.0.2 is affected by CVE-2026-136568 /
+  GHSA-rqwp-67g9-2w53 (ASP.NET Core denial of service, `>= 10.0.0 < 10.0.16`); every consumer's restore warned NU1903. Also brings
+  RTC 2.5.13-2.5.15's signaling-client announce fixes.
+- PlaywrightMultiTest: SpawnDev.RTC.Server 2.5.12 -> 2.5.16. Demo: `Microsoft.AspNetCore.Components.WebAssembly` (+ DevServer)
+  10.0.2 -> 10.0.16, SpawnDev.SpawnJS 3.0.12 -> 3.0.14.
+
 ## 0.3.6 (2026-12-08)
 
 Prerelease check (Lore, SpawnGen big-clips 9ab9ccf on 0.3.6-local.3 + Swarm 0.3.11-local.1, same code as this release): SpawnGen.Hive.Tests
