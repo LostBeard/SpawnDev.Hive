@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8 (2026-12-14)
+
+- SpawnDev.Swarm 0.3.12 -> 0.3.14, which moves SpawnDev.RTC 2.5.16 -> 2.5.18:
+  - RTC 2.5.18 (SpawnDev.SIPSorcery 10.0.21): a desktop data channel's `OnBufferedAmountLow` is raised from the SCTP send loop
+    instead of by polling `bufferedAmount` every 20 ms. Swarm waits on it for backpressure; SpawnDev.WebTorrent measured its desktop
+    seeder to Chrome going from 2.8 to 17.5-23.1 MB/s with the same change.
+  - RTC 2.5.17: `IRTCPeerConnection.GetSelectedRouteAsync()` (direct or relayed), and Swarm's tracker TURN uses RTC's
+    `PrepareTurnAsync` / `WithTurn`.
+- PlaywrightMultiTest: SpawnDev.RTC.Server 2.5.16 -> 2.5.18.
+
 ## 0.3.7 (2026-12-13)
 
 - Security: SpawnDev.Swarm 0.3.11 -> 0.3.12, which moves SpawnDev.RTC 2.5.12 -> 2.5.16. RTC up to 2.5.15 referenced
