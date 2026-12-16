@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.9 (2026-12-16)
+
+- SpawnDev.Swarm 0.3.14 -> 0.3.15 / SpawnDev.RTC 2.5.19: `SwarmSession.GetSelectedRouteAsync()` (direct or relayed) on the
+  session each member gets in `HiveMemberOptions.OnSession`, and a dropped tracker socket reconnects after 1-5 s (was 20 s to 5.5 min).
+- PlaywrightMultiTest: SpawnDev.RTC.Server 2.5.19; a browser lane that does not start now fails the run.
+
 ## 0.3.8 (2026-12-14)
 
 - SpawnDev.Swarm 0.3.12 -> 0.3.14, which moves SpawnDev.RTC 2.5.16 -> 2.5.18:
