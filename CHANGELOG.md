@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10 (2026-12-17)
+
+- SpawnDev.Swarm 0.3.15 -> 0.3.16 / SpawnDev.RTC 2.5.20: when one packet from a browser was lost, a desktop member threw away nearly
+  everything that followed it and the session could stall for seconds to minutes.
+
 ## 0.3.9 (2026-12-16)
 
 - SpawnDev.Swarm 0.3.14 -> 0.3.15 / SpawnDev.RTC 2.5.19: `SwarmSession.GetSelectedRouteAsync()` (direct or relayed) on the
