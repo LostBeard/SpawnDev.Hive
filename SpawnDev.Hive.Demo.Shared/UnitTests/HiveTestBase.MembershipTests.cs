@@ -99,6 +99,54 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// HiveMemberOptions.OnMember (Worf, 2026-12-25): an app gets the member before it starts, so an event that is raised once cannot come before
+        /// its handler. The mark for "before": the tracker offers no TURN, and the member says so while it starts.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_OnMember_GivenTheMemberBeforeItStarts()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            var order = new List<string>();
+            var seen = new List<HiveMember>();
+            await using var a = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                new HiveMemberOptions
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    UseTrackerTurn = true,
+                    OnTurnWarning = _ => { lock (order) order.Add("starting"); },
+                    OnMember = m => { lock (order) { order.Add("member"); seen.Add(m); } },
+                });
+            lock (order)
+            {
+                Expect(seen.Count == 1 && ReferenceEquals(seen[0], a), $"OnMember was called {seen.Count} time(s){(seen.Count == 1 ? ", with another member" : "")}, expected once with the one that StartAsync returns");
+                Expect(string.Join(",", order) == "member,starting", $"the order was {string.Join(",", order)}, expected the member before it starts");
+            }
+        }
+
+        /// <summary>
+        /// An app that was stopped after it kept a registry and before it kept the trust state starts with a registry that is one newer than the trust
+        /// state's, signed by another owner. Whether that one follows is not known, so it stays open for a device that knows (RegistryForked).
+        /// </summary>
+        [TestMethod]
+        public async Task Membership_RegistryNewerThanTheTrustState_StaysOpen()
+        {
+            var h = await NewMembershipHiveAsync("A", "B");
+            var members = h.Keys.Select(k => new SwarmMember(k.PublicKey, SwarmRole.Coordinator, 20, "device", 1)).ToArray();
+            var owners = new[] { new SwarmOwner(h.Root.PublicKey, "root", 1), new SwarmOwner(h.Keys[1].PublicKey, "B", 1) };
+            async Task<byte[]> Signed(SwarmKey by, ulong seq) => (await SwarmRegistry.CreateSignedAsync(by, h.HiveId, seq, members, owners, Array.Empty<SwarmRevocation>())).ToWire();
+            var own = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            var (first, second, third) = (await Signed(h.Root, 1), await Signed(h.Root, 2), await Signed(h.Keys[1], 3));
+            foreach (var r in new[] { first, second }) Expect(await own.AcceptAsync(r) == RegistryDecision.Accepted, "test setup: the first two registries");
+            var trust = own.ExportTrustState();
+            foreach (var (registry, seq, format, what) in new[] { (second, 2ul, RegistryVerifier.TrustStateFormatWithProof, "nothing newer"), (third, 3ul, RegistryVerifier.TrustStateFormatUnsettled, "one newer") })
+            {
+                var v = await new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, registry, TrackerUrl) { TrustState = trust }.VerifierAsync(Crypto);
+                Expect(v.Current?.Seq == seq, $"{what}: the device holds {v.Current?.Seq}, expected {seq}");
+                Expect(v.ExportTrustState()[0] == format, $"{what}: the trust state has format {v.ExportTrustState()[0]}, expected {format}");
+            }
+        }
+
+        /// <summary>
         /// HiveMemberOptions.OnNode (Data, 2026-12-02): an app gets the node as soon as it exists, before it starts and before any
         /// session, so a host that observes it (SpawnDev.AI's worker host) cannot miss a directive that arrives early. Called once,
         /// with the member's own node, before StartAsync returns.

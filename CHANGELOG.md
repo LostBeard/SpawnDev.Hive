@@ -2,10 +2,13 @@
 
 ## 0.3.11 (unreleased)
 
-- SpawnDev.Swarm 0.3.16 -> 0.3.17: pairing no longer loses its last message on a busy device, a co-owner can let a new device in, and two
+- SpawnDev.Swarm 0.3.16 -> 0.3.18: pairing no longer loses its last message on a busy device, a co-owner can let a new device in, and two
   owners that change the hive while apart end on one registry. With it SpawnDev.RTC 2.5.21: a page that stays open can go on meeting
   devices after 500 connections, and a published browser app is about 10 MB smaller before compression.
 - New: `HiveMember.RegistryForked`: which of two owners' changes was dropped, and from which number on, so that an app can make them again.
+  It can come some time after the registry it is about, also after a restart: the device that brought that one may not know what came before.
+- New: `HiveMemberOptions.OnMember`: the member before it starts. Subscribe to its events there: some are raised once, and the first session can
+  open before `StartAsync` returns.
 - `HiveMemberOptions.KeepRegistry` gets the registry in force, also when it replaces one with the same sequence. Several changes in a row
   can end in one call.
 - `HiveMembership.TrustState` has to be kept from the pairing on: a device that a co-owner let in does not start without it, and now the error

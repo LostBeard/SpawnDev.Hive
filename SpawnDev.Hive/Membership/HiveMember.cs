@@ -32,7 +32,9 @@ namespace SpawnDev.Hive.Membership
             if (TrustState is { Length: > 0 })
             {
                 var restored = await RegistryVerifier.RestoreAsync(crypto, HiveId, TrustState, RootPublicKey); // the chain must start at the pinned original root
-                if (Registry.Length > 0) await restored.AcceptAsync(Registry); // NotNewer when the trust state already holds it
+                // NotNewer when the trust state already holds it. The app may have kept a registry and been stopped before the trust state: then it is not
+                // known whether this one, from whoever signed it, follows the one in there, so it is not handed in as signed here.
+                if (Registry.Length > 0) await restored.AcceptAsync(Registry, Array.Empty<byte[]>());
                 if (restored.Current == null) throw new InvalidOperationException("The trust state holds no verified registry.");
                 return restored;
             }
@@ -78,6 +80,14 @@ namespace SpawnDev.Hive.Membership
         /// to its SharedWorker (Data, 2026-12-02: a Load that came before the app's own Observe(member.Node) was not announced).
         /// </summary>
         public Action<HiveNode>? OnNode { get; init; }
+
+        /// <summary>
+        /// Called once with the member before it starts and before any session: subscribe to its events here. <see cref="HiveMember.RegistryForked"/>,
+        /// <see cref="HiveMember.RotationConflicted"/> and <see cref="HiveMember.RemovedFromHive"/> are raised once, and the first session can open
+        /// before <see cref="HiveMember.StartAsync"/> returns, so a handler added after it can miss them (Worf, 2026-12-25). Runs before the member
+        /// joins the hive, so return quickly; when it throws, <see cref="HiveMember.StartAsync"/> fails with that exception.
+        /// </summary>
+        public Action<HiveMember>? OnMember { get; init; }
 
         /// <summary>Socket options for the tracker connection (e.g. pinning a self-hosted tracker's certificate), or null.</summary>
         public Action<System.Net.WebSockets.ClientWebSocketOptions>? ConfigureSocket { get; init; }
@@ -166,7 +176,9 @@ namespace SpawnDev.Hive.Membership
         /// <summary>
         /// Raised when two owners changed the hive while they could not reach each other: one line of changes stands, the other was dropped. When
         /// <see cref="RegistryFork.WasCurrent"/> is true, every change this device's owner made above <see cref="RegistryFork.LastCommonSeq"/> is
-        /// gone and has to be made again if it is still wanted. That number is null when it is not known: then ask the person.
+        /// gone and has to be made again if it is still wanted. That number is null when it is not known: then ask the person. It can come some time after
+        /// the registry it is about, also after a restart: the device that brought that one may not know what came before. Told once, so
+        /// subscribe in <see cref="HiveMemberOptions.OnMember"/>.
         /// </summary>
         public event Action<RegistryFork>? RegistryForked
         {
@@ -262,6 +274,7 @@ namespace SpawnDev.Hive.Membership
             member = new HiveMember(connector, coordinator, node, verifier, o.KeepRegistry, o.KeepTrustState, Convert.ToHexString(membership.DeviceKey.PublicKey).ToLowerInvariant());
             verifier.Accepted += member.OnRegistryAccepted;
             verifier.TrustStateChanged += member.OnTrustStateChanged;
+            o.OnMember?.Invoke(member);
             member.OnTrustStateChanged(); // keep the starting state once (a membership kept before trust states existed gets one)
             coordinator.Start();
             node.Start();

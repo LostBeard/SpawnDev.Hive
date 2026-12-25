@@ -27,6 +27,7 @@ The usual entry point is `HiveMember`: one call starts the connector, the coordi
 var member = await HiveMember.StartAsync(crypto, membership, myHost, new HiveMemberOptions
 {
     KeepRegistry = wire => SaveAsync("registry", wire),   // persist newer registries (and KeepTrustState for takeovers)
+    OnMember = m => { /* optional: subscribe to its events here (RegistryForked, RemovedFromHive, ...): before any session */ },
     OnNode = node => { /* optional: the node before it starts, e.g. to watch its directives */ },
     OnSession = session => { /* register your own message types */ },
 });
