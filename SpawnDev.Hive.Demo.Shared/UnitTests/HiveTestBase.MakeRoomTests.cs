@@ -43,6 +43,10 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 $"expected one Load of image on b that may drop chat: {Show(plan)}");
             Expect(plan.MadeRoom.Count == 1 && plan.MadeRoom[0].PeerId == "b" && plan.MadeRoom[0].Skill.Key == "image", "the plan does not say where room was made");
 
+            // Also when b is answering and a could change at once: a would have to download the model first.
+            var busy = HivePlanner.Plan(new HiveSnapshot(new[] { peers[0], peers[1] with { Resident = new[] { Six("chat", leases: 1) } } }, demand, Placed(("chat", new[] { "a", "b" }))));
+            Expect(On(busy, "chat").SequenceEqual(new[] { "a" }) && busy.Directives.Count == 0 && busy.MadeRoom.Single().PeerId == "b", $"expected image to wait for b, which has it on disk: {Show(busy)}");
+
             // Known, but not asked for: nothing gives way.
             var idle = HivePlanner.Plan(new HiveSnapshot(peers, new[] { demand[0], Want(SixSkill("image"), rps: 0) }, Placed(("chat", new[] { "a", "b" }))));
             Expect(On(idle, "chat").Count == 2 && idle.Directives.Count == 0 && idle.MadeRoom.Count == 0, $"a skill nobody asks for took a place: {Show(idle)}");
@@ -53,7 +57,8 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         public void MakeRoom_LeastDemandPerPeerGoes_FirstCopiesStay()
         {
             var disk = new[] { "chat", "speech", "image" };
-            HivePeerState On1(string id, string model) => Peer(id, Slot, new[] { Six(model) }, cached: disk);
+            // The devices with speech are slower, so by the time a request takes the others would be chosen.
+            HivePeerState On1(string id, string model) => Peer(id, Slot, new[] { Six(model) }, cached: disk, speed: model == "speech" ? 0.6 : 1.0);
             var plan = HivePlanner.Plan(new HiveSnapshot(new[] { On1("a", "chat"), On1("b", "chat"), On1("c", "speech"), On1("d", "speech") },
                 new[] { Want(SixSkill("chat"), rps: 4, secs: 0.1), Want(SixSkill("speech"), rps: 0.6, secs: 0.1), Want(SixSkill("image"), rps: 0.05, secs: 0.1) },
                 Placed(("chat", new[] { "a", "b" }), ("speech", new[] { "c", "d" }))));
