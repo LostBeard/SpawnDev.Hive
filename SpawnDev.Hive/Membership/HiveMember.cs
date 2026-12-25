@@ -18,6 +18,8 @@ namespace SpawnDev.Hive.Membership
         /// The device's kept trust state (<see cref="HiveMemberOptions.KeepTrustState"/>, Swarm's <see cref="RegistryVerifier.ExportTrustState"/>),
         /// or null. When set, the verifier is restored from it, so the pin follows an owner takeover, superseded and refused keys stay
         /// refused, and an unresolved conflict stays unresolved. <see cref="RootPublicKey"/> stays the hive's original root.
+        /// <para>Keep it from the pairing on (the verifier that <c>PairingGuest.JoinAsync</c> returns has it): a registry signed by a
+        /// co-owner cannot be verified from the root alone, so without this a device that a co-owner let in does not start.</para>
         /// </summary>
         public byte[]? TrustState { get; init; }
 
@@ -36,6 +38,7 @@ namespace SpawnDev.Hive.Membership
             }
             var v = new RegistryVerifier(crypto, HiveId, RootPublicKey);
             var decision = await v.AcceptAsync(Registry);
+            if (decision == RegistryDecision.SignerNotAuthorized) throw new InvalidOperationException("The hive registry was refused: a co-owner signed it, and without the trust state (HiveMembership.TrustState) nothing here proves that co-owner.");
             if (decision != RegistryDecision.Accepted) throw new InvalidOperationException($"The hive registry was refused ({decision}).");
             return v;
         }
@@ -51,10 +54,10 @@ namespace SpawnDev.Hive.Membership
         public HiveNodeOptions? Node { get; init; }
 
         /// <summary>
-        /// Where a newer registry is kept for the next start (a folder, browser storage), or null. Called for every registry the member
-        /// ADOPTS that is strictly newer than the last one kept, from any path (a handshake with a member that has it, or
-        /// <see cref="HiveMember.AcceptRegistryAsync"/>), never for an equal or older one. Runs off the accepting path, one call at a
-        /// time; a failure is reported through <see cref="HiveMember.KeepRegistryFailed"/> and never fails a session.
+        /// Where the registry is kept for the next start (a folder, browser storage), or null. Called with the one in force after the member
+        /// ADOPTS one, from any path (a handshake with a member that has it, or <see cref="HiveMember.AcceptRegistryAsync"/>); several
+        /// in a row can end in one call with the last. Its sequence is higher than the last one's, or the same when two owners signed at once
+        /// (<see cref="HiveMember.RegistryForked"/>), so write what you are given. Runs off the accepting path, one call at a time; a failure is reported through <see cref="HiveMember.KeepRegistryFailed"/> and never fails a session.
         /// </summary>
         public Func<byte[], Task>? KeepRegistry { get; init; }
 
@@ -112,12 +115,12 @@ namespace SpawnDev.Hive.Membership
         private readonly SemaphoreSlim _keepTrustGate = new(1, 1);
         private int _trustDirty;
         private readonly HashSet<SwarmSession> _sessions = new();
-        private ulong _keptSeq;
+        private SwarmRegistry? _kept;
 
         private HiveMember(SwarmConnector connector, SwarmCoordinator coordinator, HiveNode node, RegistryVerifier verifier, Func<byte[], Task>? keep, Func<byte[], Task>? keepTrust, string deviceId)
         {
             _connector = connector; Coordinator = coordinator; Node = node; _verifier = verifier; _keep = keep; _keepTrust = keepTrust; DeviceId = deviceId;
-            _keptSeq = verifier.Current?.Seq ?? 0;
+            _kept = verifier.Current;
         }
 
         /// <summary>The coordination this member takes part in.</summary>
@@ -158,6 +161,17 @@ namespace SpawnDev.Hive.Membership
         {
             add => _connector.OnHandshakeFailed += value;
             remove => _connector.OnHandshakeFailed -= value;
+        }
+
+        /// <summary>
+        /// Raised when two owners changed the hive while they could not reach each other: one line of changes stands, the other was dropped. When
+        /// <see cref="RegistryFork.WasCurrent"/> is true, every change this device's owner made above <see cref="RegistryFork.LastCommonSeq"/> is
+        /// gone and has to be made again if it is still wanted. That number is null when it is not known: then ask the person.
+        /// </summary>
+        public event Action<RegistryFork>? RegistryForked
+        {
+            add => _verifier.RegistryForked += value;
+            remove => _verifier.RegistryForked -= value;
         }
 
         /// <summary>
@@ -265,16 +279,15 @@ namespace SpawnDev.Hive.Membership
         private void OnRegistryAccepted(SwarmRegistry registry)
         {
             if (_keep == null) return;
-            var wire = registry.ToWire();
-            var seq = registry.Seq;
             _ = Task.Run(async () =>
             {
                 await _keepGate.WaitAsync();
                 try
                 {
-                    if (seq <= _keptSeq) return; // an equal or older one: a newer one was kept meanwhile
-                    await _keep(wire);
-                    _keptSeq = seq;
+                    var now = _verifier.Current; // the latest, not the one this was raised for
+                    if (now == null || ReferenceEquals(now, _kept)) return;
+                    await _keep(now.ToWire());
+                    _kept = now;
                 }
                 catch (Exception ex) { KeepRegistryFailed?.Invoke(ex); }
                 finally { _keepGate.Release(); }

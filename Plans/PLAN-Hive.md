@@ -192,6 +192,8 @@ Data-channel rules (Tuvok, 2026-11-29):
 - 0x200-0x2FF: SpawnGen remote slices (M4; Lore's schema, proposed 0x200 SliceRequest, 0x201 SliceResult, 0x202 Cancel, 0x203 SliceError).
 - 0x400-0x4FF: Hive core (adverts, telemetry, demand, directives, placement; see the M2 design).
 - 0x300-0x3FF: Swarm benches and demos only (`/bench-hidden` uses 0x300-0x303); never in a product hive.
+- 0x500-0x5FF: BrainSpawn, files that one device makes for another (Worf, 2026-12-24: 0x500 which file the next piece belongs to, 0x501 the piece; both on swarm-bulk).
+- 0x600 and up: free. The short list is in `SwarmSession.ReserveRange`; add new ranges in both places.
 
 **Two-machine tracker (Seven, 2026-11-30):** self-host `SpawnDev.RTC.ServerApp` on one hive machine; do not use a public tracker. A public tracker is an outside dependency in a gate, and it sees every SDP: LAN addresses and DTLS fingerprints. Swarm's handshake stops it impersonating a peer, but not from collecting those. Start it with `dotnet run -c Release --no-launch-profile` (or set `ASPNETCORE_URLS=http://0.0.0.0:5590`): a plain `dotnet run` takes launchSettings' `http://localhost:5590` and is unreachable from the other machine. Allow inbound TCP 5590 on that machine's firewall. Desktop peers use `ws://<host-LAN-IP>:5590/announce`. Browser peers on an https page need `wss://` (TLS via `ASPNETCORE_URLS` with a certificate, or a reverse proxy). Peers on one LAN connect over host candidates with no STUN; across networks, ServerApp's built-in STUN/TURN (`RTC:StunTurn`) is there.
 

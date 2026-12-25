@@ -36,6 +36,69 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// A registry signed by a co-owner: the root alone does not prove it, and the error says what is missing. With the trust state the
+        /// device kept, the same membership starts.
+        /// </summary>
+        [TestMethod]
+        public async Task Membership_CoOwnersRegistry_NeedsTheTrustState()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            var coOwner = await SwarmKey.GenerateAsync(Crypto);
+            async Task<byte[]> Signed(SwarmKey by, ulong seq) => (await SwarmRegistry.CreateSignedAsync(by, h.HiveId, seq,
+                new[] { new SwarmMember(h.Keys[0].PublicKey, SwarmRole.Coordinator, 30, "A", 1) },
+                new[] { new SwarmOwner(h.Root.PublicKey, "root", 1), new SwarmOwner(coOwner.PublicKey, "co-owner", 1) }, Array.Empty<SwarmRevocation>())).ToWire();
+            var device = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            Expect(await device.AcceptAsync(await Signed(h.Root, 1)) == RegistryDecision.Accepted, "the root's registry was refused");
+            var second = await Signed(coOwner, 2);
+            Expect(await device.AcceptAsync(second) == RegistryDecision.Accepted, "the co-owner's registry was refused");
+
+            var m = new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, second, "ws://unused/announce");
+            Exception? refused = null;
+            try { await m.VerifierAsync(Crypto); } catch (Exception ex) { refused = ex; }
+            Expect(refused is InvalidOperationException && refused.Message.Contains("TrustState"), $"without the trust state: expected an error that names it, got {refused?.Message ?? "no error"}");
+            var v = await (m with { TrustState = device.ExportTrustState() }).VerifierAsync(Crypto);
+            Expect(v.Current?.Seq == 2, $"with the trust state the device holds {v.Current?.Seq}, expected 2");
+        }
+
+        /// <summary>
+        /// Two owners changed the hive while apart, so there are two registries with one number. The member that held the dropped one keeps the
+        /// other for its next start too, although the number is the same, and is told which change was dropped.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_ForkedRegistry_KeptAndTold()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            async Task<byte[]> Named(string name) => (await SwarmRegistry.CreateSignedAsync(h.Root, h.HiveId, 2,
+                new[] { new SwarmMember(h.Keys[0].PublicKey, SwarmRole.Coordinator, 30, name, 1) },
+                new[] { new SwarmOwner(h.Root.PublicKey, "root", 1) }, Array.Empty<SwarmRevocation>())).ToWire();
+            var (dropped, stands) = (await Named("one"), await Named("two"));
+            var probe = new RegistryVerifier(Crypto, h.HiveId, h.Root.PublicKey);
+            Expect(await probe.AcceptAsync(dropped) == RegistryDecision.Accepted, "the first of the two was refused");
+            if (await probe.AcceptAsync(stands) != RegistryDecision.Accepted) (dropped, stands) = (stands, dropped);
+
+            var kept = new List<byte[]>();
+            var told = new List<RegistryFork>();
+            async Task KeptCount(int n)
+            {
+                var by = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < by) { lock (kept) if (kept.Count >= n) return; await Task.Delay(20); }
+            }
+            await using var a = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                new HiveMemberOptions { ConfigureSocket = TrackerSocketOptions, KeepRegistry = w => { lock (kept) kept.Add(w); return Task.CompletedTask; } });
+            a.RegistryForked += f => { lock (told) told.Add(f); };
+            Expect(await a.AcceptRegistryAsync(dropped) == RegistryDecision.Accepted, "the member refused the first of the two");
+            await KeptCount(1);
+            Expect(await a.AcceptRegistryAsync(stands) == RegistryDecision.Accepted, "the member refused the one that stands");
+            await KeptCount(2);
+            Expect(await a.AcceptRegistryAsync(dropped) == RegistryDecision.NotNewer, "the member went back to the dropped one");
+            await Task.Delay(300);
+            lock (kept) Expect(kept.Count == 2 && kept[0].AsSpan().SequenceEqual(dropped) && kept[1].AsSpan().SequenceEqual(stands),
+                $"kept {kept.Count} registries, expected 2: the first, then the one that stands");
+            lock (told) Expect(told.Count == 1 && told[0].Dropped.ToWire().AsSpan().SequenceEqual(dropped) && told[0].Kept.ToWire().AsSpan().SequenceEqual(stands) && told[0].WasCurrent,
+                $"told {told.Count} time(s), expected once with the dropped registry and the one that stands");
+        }
+
+        /// <summary>
         /// HiveMemberOptions.OnNode (Data, 2026-12-02): an app gets the node as soon as it exists, before it starts and before any
         /// session, so a host that observes it (SpawnDev.AI's worker host) cannot miss a directive that arrives early. Called once,
         /// with the member's own node, before StartAsync returns.
@@ -93,6 +156,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 var by = DateTime.UtcNow.AddSeconds(60);
                 while ((a.Sessions < 1 || b.Sessions < 1) && DateTime.UtcNow < by) await Task.Delay(200);
                 Expect(a.Sessions >= 1 && b.Sessions >= 1, $"the two members did not meet through the tracker within 60 s (A {a.Sessions}, B {b.Sessions})");
+                // The set changes first, then the event is raised: on the desktop the loop above can look in between.
+                by = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < by) { lock (changedA) if (changedA.Count > 0 && changedA[^1].Raised == a.Sessions) break; await Task.Delay(50); }
                 lock (changedA) Expect(changedA.Count > 0 && changedA.All(c => c.Raised == c.Read) && changedA[^1].Raised == a.Sessions,
                     $"A's SessionsChanged must fire after the session set changes, with the count Sessions then reads: [{string.Join(",", changedA)}], Sessions {a.Sessions}");
 
@@ -121,8 +187,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 }
                 Expect(lastReady == 0, $"A's ready time did not drop to 0 once it holds the model (last {lastReady} s)");
 
-                Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.Accepted, "A refused registry 3");
-                Expect(await a.AcceptRegistryAsync(await h.Registry(3)) == RegistryDecision.NotNewer, "A accepted registry 3 twice");
+                var third = await h.Registry(3); // one registry: signing again makes another one with the same number (its time differs)
+                Expect(await a.AcceptRegistryAsync(third) == RegistryDecision.Accepted, "A refused registry 3");
+                Expect(await a.AcceptRegistryAsync(third) == RegistryDecision.NotNewer, "A accepted registry 3 twice");
                 by = DateTime.UtcNow.AddSeconds(5);
                 while (DateTime.UtcNow < by) { lock (keptA) if (keptA.Count > 0) break; await Task.Delay(50); }
                 await Task.Delay(300);
