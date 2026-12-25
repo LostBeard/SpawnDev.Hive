@@ -87,6 +87,12 @@ namespace SpawnDev.Hive.Planning
         /// request, and no skill's further copy takes the place back. A skill that has no peer at all still may.
         /// </summary>
         public IReadOnlyCollection<(string PeerId, HiveSkill Skill)>? Held { get; init; }
+
+        /// <summary>
+        /// (peer, skill key) pairs of <see cref="CurrentPlacement"/> that this plan leaves as they are, because the coordinator is new and has
+        /// not heard yet what the peer holds (it need not be in <see cref="Peers"/>) or whether the skill is still asked for.
+        /// </summary>
+        public IReadOnlyCollection<(string PeerId, string SkillKey)>? Presumed { get; init; }
     }
 
     /// <summary>What a directive asks a peer to do.</summary>

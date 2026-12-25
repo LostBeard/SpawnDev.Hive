@@ -17,7 +17,7 @@ namespace SpawnDev.Hive
         public TimeSpan DemandWindow { get; init; } = TimeSpan.FromSeconds(30);
         /// <summary>How often the coordinator re-plans without a trigger.</summary>
         public TimeSpan PlanInterval { get; init; } = TimeSpan.FromSeconds(5);
-        /// <summary>After taking a term, the longest the coordinator waits for a quorum of adverts before planning (Data's finding E).</summary>
+        /// <summary>After taking a term, the longest the coordinator waits for the members online to say what they hold before it plans (Data's finding E).</summary>
         public TimeSpan AdvertWait { get; init; } = TimeSpan.FromSeconds(2);
 
         /// <summary>
@@ -195,7 +195,12 @@ namespace SpawnDev.Hive
             {
                 Volatile.Write(ref _advertDirty, false);
                 _nextAdvert = now + (long)_o.AdvertInterval.TotalMilliseconds;
-                _advertedTo = coord;
+                if (coord != _advertedTo)
+                {
+                    lock (_gate) _formerCoordinator = _advertedTo;
+                    _advertedTo = coord;
+                    await SendDemandAsync(coord);
+                }
                 await SendAdvertAsync(coord, 0);
             }
             // Router: demand report on the interval.
@@ -243,10 +248,16 @@ namespace SpawnDev.Hive
         private bool _advertDirty = true;
         private long _nextAdvert;
         private string? _advertedTo;
+        private string? _formerCoordinator; // whose lease ran out: a new coordinator does not wait for its answer
         private ulong _highestDirectiveTerm;
         private readonly Dictionary<string, HiveDirectiveAck?> _directivesSeen = new(StringComparer.Ordinal);
         private HivePlacementMessage? _placement;
         private TaskCompletionSource _placementSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // To a new coordinator, always before the advert and also when nothing is asked for: whoever has told it what it holds has then told it
+        // what it needs too. Until 0.3.11 the demand came with the next interval (5 s), and until then the new coordinator took every skill for
+        // one nobody asks for and unloaded it, in the whole hive.
+        private Task SendDemandAsync(string to) => SendToAsync(to, HiveWireTypes.Demand, HiveWire.Encode(DemandReport(urgent: false)));
 
         private async Task SendAdvertAsync(string to, ulong term)
         {
@@ -262,7 +273,13 @@ namespace SpawnDev.Hive
         private void OnAdvertRequest(string from, ulong term)
         {
             if (from != CoordinatorId) return; // only the lease holder asks
-            _ = SendAdvertAsync(from, term);
+            _ = AnswerAsync(from, term);
+        }
+
+        private async Task AnswerAsync(string to, ulong term)
+        {
+            await SendDemandAsync(to);
+            await SendAdvertAsync(to, term);
         }
 
         private void OnDirective(string from, HiveDirectiveMessage m)
@@ -740,10 +757,10 @@ namespace SpawnDev.Hive
                 foreach (var p in online) _onlineSince.TryAdd(p, now);
                 if (!_termReady)
                 {
-                    // Data's finding E: plan once a quorum has answered this term's request, or on the timeout, so a slow peer is not
-                    // planned as empty and then evicted.
-                    var answered = _adverts.Count(a => a.Value.Term == term && online.Contains(a.Key));
-                    if (answered < online.Count / 2 + 1 && now - _termStarted < (long)_o.AdvertWait.TotalMilliseconds) return;
+                    // Data's finding E: plan once every member online has answered this term's request, or on the timeout, so a slow peer is
+                    // not planned as empty and then evicted. (Until 0.3.11 half of them was enough, and it was.)
+                    bool Answered(string p) => p == _formerCoordinator || (p == SelfId && _host == null) || (_adverts.TryGetValue(p, out var a) && a.Term == term);
+                    if (!online.All(Answered) && now - _termStarted < (long)_o.AdvertWait.TotalMilliseconds) return;
                     _termReady = true;
                     _planDirty = true;
                 }
@@ -856,7 +873,7 @@ namespace SpawnDev.Hive
                     else if (!online.Contains(pair.Peer) || now - m.Asked > 1000 * _o.KeepPlaceLoads * _o.Planner.LoadSecondsPerGB * m.Skill.Models.Sum(x => x.Bytes) / 1e9) _madeRoom.Remove(pair);
                 }
                 var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList(), partial, unseen)
-                    { Held = _madeRoom.Select(p => (p.Key.Peer, p.Value.Skill)).ToList() };
+                    { Held = _madeRoom.Select(p => (p.Key.Peer, p.Value.Skill)).ToList(), Presumed = Presumed(now, online, demand) };
                 result = HivePlanner.Plan(snapshot, _o.Planner);
                 _planSeq++;
                 var skills = demand.ToDictionary(d => d.Skill.Key, d => d.Skill, StringComparer.Ordinal);
@@ -883,6 +900,17 @@ namespace SpawnDev.Hive
             var bytes = HiveWire.Encode(placement);
             foreach (var p in online) await SendToAsync(p, HiveWireTypes.Placement, bytes);
             Planned?.Invoke(result);
+        }
+
+        // Called under _gate: the pairs of the last placement a plan may not judge yet (HiveSnapshot.Presumed). A member is waited for as long as
+        // one without an advert may still turn out to have a host (RequesterOnlyAfter); one that left is not online, and not waited for.
+        private List<(string PeerId, string SkillKey)> Presumed(long now, List<string> online, List<HiveSkillDemand> demand)
+        {
+            var awaited = online.Where(p => p != _formerCoordinator && now - _onlineSince.GetValueOrDefault(p, now) < (long)_o.RequesterOnlyAfter.TotalMilliseconds).ToList();
+            var demandOpen = awaited.Any(p => !_reports.TryGetValue(p, out var r) || r.At < _termStarted);
+            var asked = demand.Select(d => d.Skill.Key).ToHashSet(StringComparer.Ordinal);
+            return _currentPlacement.SelectMany(p => p.Value.Select(id => (PeerId: id, SkillKey: p.Key)))
+                .Where(p => _adverts.ContainsKey(p.PeerId) ? demandOpen && !asked.Contains(p.SkillKey) && online.Contains(p.PeerId) : awaited.Contains(p.PeerId)).ToList();
         }
 
         /// <summary>Diagnostics for tests: what this node believes.</summary>

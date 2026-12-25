@@ -37,6 +37,15 @@ namespace SpawnDev.Hive.Planning
             }
             var loads = new List<HiveDirective>();
 
+            // What a new coordinator does not know yet stays as it is: neither unloaded nor evicted, and the skill counts as served there.
+            foreach (var (id, key) in snapshot.Presumed ?? Array.Empty<(string, string)>())
+            {
+                if (!placement.TryGetValue(key, out var ids)) placement[key] = ids = new List<string>();
+                if (ids.Contains(id)) continue;
+                ids.Add(id);
+                if (byId.TryGetValue(id, out var w)) w.Needed.UnionWith(catalog.TryGetValue(key, out var d) ? d.Skill.Models.Select(m => m.Key) : new[] { key });
+            }
+
             // Pass 1, stability (rule 5): a peer already placed for a skill keeps it while the skill's models are still resident
             // there, unless it is more than MoveFactor slower than the best alternative. Kept models are reserved first, so a later
             // skill's eviction can never take them.
@@ -50,6 +59,7 @@ namespace SpawnDev.Hive.Planning
                 foreach (var w in kept)
                 {
                     if (placement[key].Count >= want[key]) break;
+                    if (placement[key].Contains(w.Peer.PeerId)) continue;
                     var best = BestCandidate(work, d, o, unusable, exclude: was);
                     if (best != null && Ect(w, d, o) > o.MoveFactor * Ect(best, d, o)) continue; // much slower: let pass 2 move it
                     Reserve(w, d, want[key]);

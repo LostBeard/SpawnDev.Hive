@@ -92,18 +92,22 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         /// </summary>
         public bool HideResident { get; set; }
 
+        /// <summary>How long this host takes to say what it holds: a device that is busy with something else.</summary>
+        public TimeSpan StateDelay { get; set; }
+
         /// <summary>Drops a model without telling anyone (no Changed): "unloaded behind the coordinator's back".</summary>
         public void UnloadSilently(string modelKey) { lock (_gate) _resident.Remove(modelKey); }
 
         /// <inheritdoc/>
-        public Task<HiveHostState> GetStateAsync()
+        public async Task<HiveHostState> GetStateAsync()
         {
-            if (_frozen is HiveHostState frozen) return Task.FromResult(frozen);
+            if (StateDelay > TimeSpan.Zero) await Task.Delay(StateDelay);
+            if (_frozen is HiveHostState frozen) return frozen;
             lock (_gate)
-                return Task.FromResult(new HiveHostState(Backend, BudgetBytes,
+                return new HiveHostState(Backend, BudgetBytes,
                     _resident.Where(_ => !HideResident).Select(p => new HiveResidentModel(p.Key, p.Value.Bytes, p.Value.State, p.Value.Pinned, p.Value.Leases, p.Value.LastUsed)).ToList(),
                     Cached.ToList(), _queue, new Dictionary<string, double>(_measured), SpeedFactor, true, Array.Empty<string>(),
-                    DeviceId, DeviceTotalBytes, -1, SupportsSetBudget));
+                    DeviceId, DeviceTotalBytes, -1, SupportsSetBudget);
         }
 
         /// <inheritdoc/>

@@ -7,8 +7,11 @@
   demand for the others lasted, and its requests failed after `PickTimeout`. Now every skill gets its first device before one gets a second.
 - **A second copy gives way to a skill that is asked for and has no device.** The device first finishes what it is answering. The skill keeps
   the place for a while after its last request (new: `HiveNodeOptions.KeepPlaceLoads`), so that devices do not load two models in turn.
+- **Fix: when the coordinator left, the next one unloaded every model that was not answering at that moment,** on all devices, and loaded them
+  again when the demand was reported, up to 5 seconds later. A device that was slow to answer lost its place as well. Now the devices tell a new
+  coordinator at once what they need, it waits for all of them (at most `AdvertWait`), and what it does not know after that stays as it is.
 - Fix: for a skill of several models, a device too small for all of them could be told to drop one of them to load another.
-- New: `HivePlan.MadeRoom` and `HiveSnapshot.Held`, for apps that call the planner themselves.
+- New: `HivePlan.MadeRoom`, `HiveSnapshot.Held` and `HiveSnapshot.Presumed`, for apps that call the planner themselves.
 
 ## 0.3.11 (2026-12-25)
 

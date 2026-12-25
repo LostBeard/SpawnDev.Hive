@@ -171,7 +171,11 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 Expect(await v.AcceptAsync(reg.ToWire()) == RegistryDecision.Accepted, "registry");
                 // Demand counts for 4 s. A load from disk is planned with 1.2 s, so the place is kept for 6 s after that.
                 g.Members.Add(await NewGateMemberAsync(names[i], keys[i], v, new HiveTestHost("test", Slot, new[] { "chat", "image" }, TimeSpan.FromMilliseconds(300)),
-                    demandWindow: TimeSpan.FromSeconds(4), planner: new HivePlannerOptions { LoadSecondsPerGB = 0.2 }));
+                    new HiveNodeOptions
+                    {
+                        AdvertInterval = TimeSpan.FromSeconds(1), DemandInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromSeconds(1), AdvertWait = TimeSpan.FromSeconds(1),
+                        PickTimeout = TimeSpan.FromSeconds(25), DemandWindow = TimeSpan.FromSeconds(4), Planner = new HivePlannerOptions { LoadSecondsPerGB = 0.2 },
+                    }));
             }
             var (A, B) = (g["A"], g["B"]);
             using var stop = new CancellationTokenSource();
