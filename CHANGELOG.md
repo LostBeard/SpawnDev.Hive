@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.3.11 (unreleased)
+## 0.3.11 (2026-12-25)
 
-- SpawnDev.Swarm 0.3.16 -> 0.3.18: pairing no longer loses its last message on a busy device, a co-owner can let a new device in, and two
+- **Security, for a hive with more than one owner:** SpawnDev.Swarm 0.3.16 -> 0.3.18. The removal of a device could fail without a word; see its changelog.
+- With the same update pairing no longer loses its last message on a busy device, a co-owner can let a new device in, and two
   owners that change the hive while apart end on one registry. With it SpawnDev.RTC 2.5.21: a page that stays open can go on meeting
   devices after 500 connections, and a published browser app is about 10 MB smaller before compression.
 - New: `HiveMember.RegistryForked`: which of two owners' changes was dropped, and from which number on, so that an app can make them again.
