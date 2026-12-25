@@ -80,7 +80,14 @@ namespace SpawnDev.Hive.Planning
     /// <param name="UnseenMembers">The members the coordinator had not seen when it planned (for logs and gates; empty when whole).</param>
     public sealed record HiveSnapshot(IReadOnlyList<HivePeerState> Peers, IReadOnlyList<HiveSkillDemand> Demand,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? CurrentPlacement = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? Retiring = null,
-        IReadOnlyCollection<(string PeerId, string SkillKey)>? Unusable = null, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null);
+        IReadOnlyCollection<(string PeerId, string SkillKey)>? Unusable = null, bool PartialView = false, IReadOnlyList<string>? UnseenMembers = null)
+    {
+        /// <summary>
+        /// Skills that were given another's place on a peer (<see cref="HivePlan.MadeRoom"/>) not long ago. Their models stay there after the last
+        /// request, and no skill's further copy takes the place back. A skill that has no peer at all still may.
+        /// </summary>
+        public IReadOnlyCollection<(string PeerId, HiveSkill Skill)>? Held { get; init; }
+    }
 
     /// <summary>What a directive asks a peer to do.</summary>
     public enum HiveDirectiveKind
@@ -129,6 +136,12 @@ namespace SpawnDev.Hive.Planning
         /// (<see cref="HiveRouteEstimate.ReadySeconds"/>), so a peer that must first download the weights is not picked as if it held them.
         /// </summary>
         public IReadOnlyDictionary<string, IReadOnlyDictionary<string, double>>? ReadySeconds { get; init; }
+
+        /// <summary>
+        /// Peers where another skill's further copy gave way in this plan, and the skill it was for. That skill is placed there now, or by a later
+        /// plan when the peer has finished what it is answering.
+        /// </summary>
+        public IReadOnlyList<(string PeerId, HiveSkill Skill)> MadeRoom { get; init; } = Array.Empty<(string, HiveSkill)>();
     }
 
     /// <summary>Planner tuning.</summary>

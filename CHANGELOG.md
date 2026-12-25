@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.12 (unreleased)
+
+- **Fix: a skill could be left without a device while another had two.** The planner gave each skill all the devices it wanted, busiest first,
+  before the next got any. After a device was lost, or when the memory of all devices was taken, a skill could wait for as long as the
+  demand for the others lasted, and its requests failed after `PickTimeout`. Now every skill gets its first device before one gets a second.
+- **A second copy gives way to a skill that is asked for and has no device.** The device first finishes what it is answering. The skill keeps
+  the place for a while after its last request (new: `HiveNodeOptions.KeepPlaceLoads`), so that devices do not load two models in turn.
+- Fix: for a skill of several models, a device too small for all of them could be told to drop one of them to load another.
+- New: `HivePlan.MadeRoom` and `HiveSnapshot.Held`, for apps that call the planner themselves.
+
 ## 0.3.11 (2026-12-25)
 
 - **Security, for a hive with more than one owner:** SpawnDev.Swarm 0.3.16 -> 0.3.18. The removal of a device could fail without a word; see its changelog.

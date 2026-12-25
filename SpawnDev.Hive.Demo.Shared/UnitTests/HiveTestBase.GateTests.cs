@@ -43,14 +43,14 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             public GateMember this[string n] => Members.Single(m => m.Name == n);
         }
 
-        private async Task<GateMember> NewGateMemberAsync(string name, SwarmKey key, RegistryVerifier verifier, HiveTestHost host)
+        private async Task<GateMember> NewGateMemberAsync(string name, SwarmKey key, RegistryVerifier verifier, HiveTestHost host, TimeSpan? demandWindow = null, HivePlannerOptions? planner = null)
         {
             var coordinator = new SwarmCoordinator(Crypto, key, verifier, GateLease);
             var node = new HiveNode(coordinator, key.PublicKey, host, new HiveNodeOptions
             {
                 AdvertInterval = TimeSpan.FromSeconds(1), DemandInterval = TimeSpan.FromSeconds(1), PlanInterval = TimeSpan.FromSeconds(1),
                 AdvertWait = TimeSpan.FromSeconds(1), RetryAfter = TimeSpan.FromSeconds(5), DirectiveResendAfter = TimeSpan.FromSeconds(3),
-                PickTimeout = TimeSpan.FromSeconds(25), DemandWindow = TimeSpan.FromSeconds(30),
+                PickTimeout = TimeSpan.FromSeconds(25), DemandWindow = demandWindow ?? TimeSpan.FromSeconds(30), Planner = planner ?? new(),
             });
             await Task.CompletedTask;
             return new GateMember { Name = name, Key = key, Verifier = verifier, Coordinator = coordinator, Host = host, Node = node };

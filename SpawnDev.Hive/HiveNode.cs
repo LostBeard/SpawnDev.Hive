@@ -43,6 +43,12 @@ namespace SpawnDev.Hive
         public double DefaultBytesPerSecond { get; init; } = 10_000_000;
         /// <summary>The node's loop period.</summary>
         public TimeSpan Tick { get; init; } = TimeSpan.FromMilliseconds(100);
+        /// <summary>
+        /// When a skill without a peer was given the place of another's further copy, it keeps it for this many times its load from disk
+        /// (<see cref="HivePlannerOptions.LoadSecondsPerGB"/>) after the demand for it has ended. So a skill that is asked for now and then does
+        /// not make a device load the two in turn.
+        /// </summary>
+        public double KeepPlaceLoads { get; init; } = 5;
         /// <summary>Planner tuning.</summary>
         public HivePlannerOptions Planner { get; init; } = new();
     }
@@ -629,6 +635,8 @@ namespace SpawnDev.Hive
             return map;
         }
         private IReadOnlyDictionary<string, IReadOnlyList<string>> _retiring = new Dictionary<string, IReadOnlyList<string>>();
+        // Skills that were given another's place (HivePlan.MadeRoom), and when they were last asked for (HiveNodeOptions.KeepPlaceLoads).
+        private readonly Dictionary<(string Peer, string Skill), (HiveSkill Skill, long Asked)> _madeRoom = new();
 
         /// <summary>The coordinator's last plan (null on a member that has not planned in its current term).</summary>
         public HivePlan? LastPlan { get; private set; }
@@ -719,6 +727,7 @@ namespace SpawnDev.Hive
                     _currentSeconds = _placement?.SecondsPerRequest;
                     _currentReady = _placement?.ReadySeconds;
                     _retiring = new Dictionary<string, IReadOnlyList<string>>();
+                    _madeRoom.Clear();
                     LastPlan = null;
                 }
                 var req = HiveWire.EncodeAdvertRequest(term);
@@ -841,7 +850,13 @@ namespace SpawnDev.Hive
                     var missing = unseen.ToArray();
                     _ = Task.Run(() => { try { PartialViewExpired?.Invoke(missing); } catch { } });
                 }
-                var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList(), partial, unseen);
+                foreach (var (pair, m) in _madeRoom.ToList())
+                {
+                    if (demand.Any(d => d.Skill.Key == pair.Skill)) _madeRoom[pair] = (m.Skill, now);
+                    else if (!online.Contains(pair.Peer) || now - m.Asked > 1000 * _o.KeepPlaceLoads * _o.Planner.LoadSecondsPerGB * m.Skill.Models.Sum(x => x.Bytes) / 1e9) _madeRoom.Remove(pair);
+                }
+                var snapshot = new HiveSnapshot(peers, demand, _currentPlacement, _retiring, _unusable.Keys.Select(k => (k.Peer, k.Skill)).ToList(), partial, unseen)
+                    { Held = _madeRoom.Select(p => (p.Key.Peer, p.Value.Skill)).ToList() };
                 result = HivePlanner.Plan(snapshot, _o.Planner);
                 _planSeq++;
                 var skills = demand.ToDictionary(d => d.Skill.Key, d => d.Skill, StringComparer.Ordinal);
@@ -858,6 +873,7 @@ namespace SpawnDev.Hive
                 _currentSeconds = result.SecondsPerRequest;
                 _currentReady = result.ReadySeconds;
                 _retiring = result.Retiring;
+                foreach (var (peer, skill) in result.MadeRoom) _madeRoom[(peer, skill.Key)] = (skill, now);
                 foreach (var k in _assigned.Keys.Where(k => !(result.Placement.TryGetValue(k.Skill, out var ps) && ps.Contains(k.Peer, StringComparer.Ordinal))).ToList()) _assigned.Remove(k);
                 LastPlan = result;
                 _broadcastDirty = false;

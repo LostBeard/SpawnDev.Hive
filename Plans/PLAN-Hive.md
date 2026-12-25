@@ -512,7 +512,7 @@ Every other member advertises, reports demand, obeys directives and keeps the la
 ### The planner: `HivePlan Plan(HiveSnapshot)` (pure, deterministic)
 Input: members (role, online), adverts, telemetry, demand and the current placement. Output: the new placement and the directive list. Same input, same output, so it is unit-testable without peers. Rules, in order:
 1. **Drop the dead.** A member that left, or whose session closed, loses all its placements. Its skills with demand become unplaced.
-2. **Replicas per skill:** `want = clamp(ceil(demandRate x estSecondsPerRequest / targetUtilisation), 1, MaxReplicas)` for a skill with demand. A skill above `HotThreshold` gets at least 2, for redundancy. A skill with no demand for `IdleWindow` gets 0.
+2. **Replicas per skill:** `want = clamp(ceil(demandRate x estSecondsPerRequest / targetUtilisation), 1, MaxReplicas)` for a skill with demand. A skill above `HotThreshold` gets at least 2, for redundancy. A skill with no demand for `IdleWindow` gets 0. Every skill gets its first peer before any skill gets a further one (0.3.12): each skill used to be filled up before the next, so a busy one could take the last places and leave another with none.
 3. **Candidates** (revised while building: estimated completion time is the main key, with a load or download penalty, rather than "resident first, cached next". A strict tier order would stack hot skills on one busy peer, which is finding B's failure):
    1. already resident;
    2. cached (no download);
@@ -521,7 +521,11 @@ Input: members (role, online), adverts, telemetry, demand and the current placem
    5. plugged in before battery;
    6. the lower device key, as the deterministic tie-break.
 4. **Fit:** place on a candidate only if the expected bytes fit its free budget. If not, the planner may evict there only idle, unpinned, unleased, not-loading skills with no demand, LRU first, and it names them in the Load's `mayEvict`. It never evicts a skill with requests in flight; that eviction waits for a later plan.
-5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping.
+5. **Stability:** a skill already placed and still wanted keeps its peers. The planner moves a placement only when the peer left, refused, or is more than `MoveFactor` (2x) slower than the best candidate, which prevents flapping. **Only the first peer is safe from a skill that is asked for and has none** (0.3.12, with Data, 2026-12-25): a further copy makes a skill faster, no copy makes its requests fail after `PickTimeout`. When nothing else fits, a further copy gives way:
+   - only for a skill with requests in the demand window;
+   - on a peer that has the models on disk, then one that can change at once, then one that is changing already, then where the copies have the least demand per peer;
+   - the peer finishes what it is answering first: it leaves the placement, gets nothing else meanwhile, and a later plan loads;
+   - the skill that got the place keeps it for `KeepPlaceLoads` (5) times its load from disk after the demand has ended. Only a skill without any peer may take it before that.
 6. **Refusals:** a Refused or Failed Load marks that (peer, skill) pair unusable for `RetryAfter`, and the next plan picks the next candidate.
 
 **Data's findings F and G (2026-11-30, from reviewing Lore's offload policy), adopted:**
