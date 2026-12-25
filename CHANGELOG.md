@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.12 (unreleased)
+## 0.3.12 (2026-12-25)
 
 - **Fix: a skill could be left without a device while another had two.** The planner gave each skill all the devices it wanted, busiest first,
   before the next got any. After a device was lost, or when the memory of all devices was taken, a skill could wait for as long as the
