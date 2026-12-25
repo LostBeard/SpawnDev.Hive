@@ -57,27 +57,33 @@ namespace SpawnDev.Hive.Planning
                 }
             }
 
-            // Pass 2, replicas (rules 3 and 4): fill each skill up to its want, best estimated completion time first.
-            foreach (var d in demand)
+            // Pass 2, replicas (rules 3 and 4): one more peer for a skill, best estimated completion time first. False: nowhere it fits.
+            bool PlaceOne(HiveSkillDemand d)
             {
                 var key = d.Skill.Key;
-                while (placement[key].Count < want[key])
-                {
-                    var w = BestCandidate(work, d, o, unusable, exclude: placement[key]);
-                    // Nowhere fits within the device shares: a host on a shared device that applies SetBudget may take the device's
-                    // unclaimed memory (its share grows to hold the load; the others split the rest). Before this, a skill needing more
-                    // than an equal part of a shared device's free memory was never placed, though the device had room (SpawnDev.AI
-                    // M2 dry run 2026-11-30: qwen3 2566 MB vs a 2564 MB share, 5129 MB free).
-                    var grow = false;
-                    // Never with a partial view: a member not yet seen may share the device (see HiveSnapshot.PartialView).
-                    if (w == null && !snapshot.PartialView) { w = BestCandidate(work, d, o, unusable, exclude: placement[key], grow: true); grow = w != null; }
-                    if (w == null) break; // nowhere it fits: placed on fewer peers than wanted
-                    var (missing, mayEvict) = Admit(w, d.Skill, grow);
-                    Reserve(w, d, want[key]);
-                    placement[key].Add(w.Peer.PeerId);
-                    if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict.Count > 0 ? mayEvict : null));
-                }
+                var w = BestCandidate(work, d, o, unusable, exclude: placement[key]);
+                // Nowhere fits within the device shares: a host on a shared device that applies SetBudget may take the device's
+                // unclaimed memory (its share grows to hold the load; the others split the rest). Before this, a skill needing more
+                // than an equal part of a shared device's free memory was never placed, though the device had room (SpawnDev.AI
+                // M2 dry run 2026-11-30: qwen3 2566 MB vs a 2564 MB share, 5129 MB free).
+                var grow = false;
+                // Never with a partial view: a member not yet seen may share the device (see HiveSnapshot.PartialView).
+                if (w == null && !snapshot.PartialView) { w = BestCandidate(work, d, o, unusable, exclude: placement[key], grow: true); grow = w != null; }
+                if (w == null) return false;
+                var (missing, mayEvict) = Admit(w, d.Skill, grow);
+                Reserve(w, d, want[key]);
+                placement[key].Add(w.Peer.PeerId);
+                if (missing.Count > 0) loads.Add(new HiveDirective(w.Peer.PeerId, HiveDirectiveKind.Load, key, missing, mayEvict.Count > 0 ? mayEvict : null));
+                return true;
             }
+
+            // The first peer of every skill comes before a second one of any: a skill without a peer serves nobody, and its requests fail
+            // after PickTimeout. Until 0.3.11 each skill was filled up before the next: after a device was lost, a busy skill took the
+            // last two free places and another had none until the demand went down (about 14 s in the M2 gate, 2026-12-25).
+            foreach (var d in demand)
+                if (placement[d.Skill.Key].Count == 0 && want[d.Skill.Key] > 0) PlaceOne(d);
+            foreach (var d in demand)
+                while (placement[d.Skill.Key].Count < want[d.Skill.Key] && PlaceOne(d)) { }
 
             // Retiring: (skill, peer) pairs placed or retiring before but not placed now. Idle ones are unloaded now; busy ones stay
             // retiring (routers stop sending, a later plan unloads). Pinned models are left alone. Dead peers are dropped.

@@ -72,6 +72,27 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
             Expect(r!.ContainsKey("warm") && r.Count >= 2, $"expected the warm peer and at least one other placed: {Show(plan)}");
         }
 
+        /// <summary>
+        /// A device that held two busy skills is gone, and each of the two that are left has one place free: each skill gets one of them. The
+        /// busier skill used to take both, and the other had no peer for as long as the demand lasted (the M2 gate, 2026-12-25).
+        /// </summary>
+        [TestMethod]
+        public void Planner_EverySkillHasAPeer_BeforeOneHasTwo()
+        {
+            var (chat, image, speech) = (Skill("chat", 6 * GB), Skill("image", 6 * GB), Skill("speech", 6 * GB));
+            var cached = new[] { "chat", "image", "speech" };
+            HivePeerState Holds(string id) => Peer(id, budget: 12 * GB, resident: new[] { Res("chat", 6 * GB) }, cached: cached);
+            var plan = HivePlanner.Plan(new HiveSnapshot(new[] { Holds("c"), Holds("d") },
+                new[] { Want(chat, rps: 2, secs: 0.1), Want(image, rps: 1, secs: 0.1), Want(speech, rps: 0.6, secs: 0.1) }, Placed(("chat", new[] { "c", "d" }))));
+            Expect(On(plan, "chat").Count == 2, $"chat keeps its two peers: {Show(plan)}");
+            Expect(On(plan, "image").SequenceEqual(new[] { "c" }) && On(plan, "speech").SequenceEqual(new[] { "d" }), $"expected image on c and speech on d: {Show(plan)}");
+
+            // With room for all of it, the second peers follow.
+            var roomy = HivePlanner.Plan(new HiveSnapshot(new[] { Peer("c", budget: 18 * GB, cached: cached), Peer("d", budget: 18 * GB, cached: cached) },
+                new[] { Want(chat, rps: 2, secs: 0.1), Want(image, rps: 1, secs: 0.1), Want(speech, rps: 0.6, secs: 0.1) }));
+            foreach (var s in cached) Expect(On(roomy, s).Count == 2, $"{s} is busy enough for two peers and there is room: {Show(roomy)}");
+        }
+
         /// <summary>A peer that already holds the model gets the skill, and no load is sent.</summary>
         [TestMethod]
         public void Planner_ResidentPeer_ChosenWithoutLoad()
