@@ -13,3 +13,5 @@ or before that may be missing: add them when they turn up. The technical plan is
 | 12-14 | Test SpawnGen's Hive with BrowserStack: devices that are not on our network | Done by Lore: two Macs and NV1080, 7 of 7 on 12-15/16, 9 of 9 with 0.3.10 (`drive-hive-bs.js` in SpawnGen). To be repeated with 0.3.14 |
 | 12-24 | Every SpawnDev package on nuget.org carries the SpawnDev icon (the current one is in SpawnDev.ILGPU) | Done |
 | 12-28 | A larger hive with BrainSpawn: several PCs here and at least two from BrowserStack (passed on by Lore) | **Open**, after BrainSpawn 0.3.8 |
+| 12-28 | Keep the stats of every test run, so that drift in speed shows: "that is how we know when we are making things worse or better" (passed on by Worf) | Goes on: total and counts were kept, the times of the single tests since 12-28 (`_TestStats/durations`) |
+| 12-28 | Worf, for BrainSpawn: with each release the time until two devices are connected, until a returning device is seen again, until all offers are there with five devices, and MB/s between two devices | **Open**: a benchmark for the four, first with the released versions |
