@@ -1,7 +1,10 @@
 # Changelog
 
-## 0.3.14-local.1
+## 0.3.14 (unreleased)
 
+- **Two devices that lose their connection find each other again within seconds,** not at the tracker's next announce, which is up to 120 s away on
+  the hub. And a page that was busy for more than 6 s no longer takes its peers for dead (SpawnDev.Swarm 0.3.21 -> 0.3.22).
+- Desktop: transfers use the line, many times faster over Wi-Fi (SpawnDev.RTC 2.5.25).
 - **Fix: what changed just before a member was disposed could be lost.** `HiveMember.DisposeAsync` did not wait for `KeepTrustState` and
   `KeepRegistry`, so a conflict a person had just settled could be there again at the next start. Now both have ended when it returns.
 - A trust state that could not be kept (`KeepTrustStateFailed`) is tried again when the member is disposed, not only with the next change.

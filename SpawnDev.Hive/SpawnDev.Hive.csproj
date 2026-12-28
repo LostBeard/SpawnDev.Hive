@@ -6,7 +6,7 @@
 		<Nullable>enable</Nullable>
 		<!-- A published app keeps only what it uses of this library. Sets IsTrimmable and turns on the trim and AOT warnings. -->
 		<IsAotCompatible>true</IsAotCompatible>
-		<Version>0.3.14-local.1</Version>
+		<Version>0.3.14-local.2</Version>
 		<PackageId>SpawnDev.Hive</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
@@ -14,14 +14,14 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<PackageReleaseNotes>v0.3.14: a registry or trust state that changed just before a member was disposed is kept. Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.14: a lost connection between two living devices is back within seconds, a busy page does not drop its peers, and a registry or trust state that changed just before a member was disposed is kept. Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 		<PackageIcon>icon-128.png</PackageIcon>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.3.21" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.3.22-local.1" />
 	</ItemGroup>
 
 	<ItemGroup>
