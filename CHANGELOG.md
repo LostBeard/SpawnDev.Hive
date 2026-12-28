@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.13 (2026-12-27)
+
+- **Fix (desktop): devices on a busy computer lost packets and sometimes their connection** (SpawnDev.Swarm 0.3.18 -> 0.3.21, SpawnDev.RTC 2.5.24).
+- With the same update: two devices that offer each other a connection at the same moment no longer miss each other, and a device that stays in the
+  hive for hours collects neither connections nor threads of peers that left.
+
 ## 0.3.12 (2026-12-25)
 
 - **Fix: a skill could be left without a device while another had two.** The planner gave each skill all the devices it wanted, busiest first,
