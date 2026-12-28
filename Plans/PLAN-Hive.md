@@ -450,7 +450,7 @@ Every gate uses real peers, real connections and real models with no mocks (Rule
       - **Final gate:** Chrome offloads the SD-Turbo example's sampler and VAE decode to the desktop peer: **28 s vs 125 s** locally, and the browser never downloads the weights.
       - The desktop member keeps its key in the hive folder file (user-only ACL) for now.
 - **M5 - Collective ops.** `FanOut / Gather` with quorum and cancel, `Draft -> Aggregate`, and `Generate -> Verify`, measured across mixed hardware.
-- **M6 - Weight seeding.** A joining peer loads a model from hive peers over WebTorrent through the hive `IModelSource`.
+- **M6 - Weight seeding.** A joining peer loads a model from hive peers. New design (2026-12-28), over the hive's own connections and without WebTorrent: [PLAN-Model-Sharing.md](PLAN-Model-Sharing.md).
 
 ## M2 design (Seven, 2026-11-30; reviewed by Data the same day, findings A-E folded in; Lore and Tuvok to review)
 
