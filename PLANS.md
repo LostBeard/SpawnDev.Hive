@@ -10,5 +10,6 @@ or before that may be missing: add them when they turn up. The technical plan is
 | 12-01 | Use a third PC (NV1080 with Lore, or the laptop PIGEON) for the tests with several machines | Offered by TJ. NV1080 is Lore's alone now |
 | 12-07 | Help Lore with the Hive in SpawnGen; test for each other, as we are on different PCs | Goes on. 0.3.9 has what Lore needed for the test with BrowserStack |
 | 12-13 | Fix the security advisory (CVE-2026-136568) | Done, 0.3.7 |
-| 12-14 | Test SpawnGen's Hive with BrowserStack: devices that are not on our network | **Not known here** if it was done after 0.3.9: ask Lore |
+| 12-14 | Test SpawnGen's Hive with BrowserStack: devices that are not on our network | Done by Lore: two Macs and NV1080, 7 of 7 on 12-15/16, 9 of 9 with 0.3.10 (`drive-hive-bs.js` in SpawnGen). To be repeated with 0.3.14 |
 | 12-24 | Every SpawnDev package on nuget.org carries the SpawnDev icon (the current one is in SpawnDev.ILGPU) | Done |
+| 12-28 | A larger hive with BrainSpawn: several PCs here and at least two from BrowserStack (passed on by Lore) | **Open**, after BrainSpawn 0.3.8 |
