@@ -65,4 +65,5 @@ Splitting one model over several devices, models of people outside the hive, fil
   property on each: given the content id, the size and the first byte, a stream or null (desktop: `Stream`; browser: a JS stream or `Uint8Array` parts). It is asked only
   where the id is known before the download. The answer carries a name for the progress. A failed check is told to the hook. Tuvok builds it when step 1 speaks for it.
 - Data, answered 2026-12-28: on the desktop yes, `OllamaRegistry` checks the digest and records it, and can tell it before the download (a small change). Not in our store: models in the
-  Ollama app's own folder. **Open (Tuvok):** does `HubModelSource.OpenOllamaAsync` record an id in a browser? Data builds step 3 when step 1 speaks for it.
+  Ollama app's own folder. In a browser, Ollama's large files get no id today: `ModelsHost.MirrorContentIdAsync` answers only for `org/repo/resolve/...`, and the host's `ollama/mirror-manifest.json` lists 3 files
+  (checked 2026-12-28). The digest in Ollama's own manifest is the sha256 needed; Tuvok takes it from there when the hook is built. Data builds step 3 when step 1 speaks for it.
