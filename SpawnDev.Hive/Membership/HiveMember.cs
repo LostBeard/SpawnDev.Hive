@@ -123,7 +123,9 @@ namespace SpawnDev.Hive.Membership
         private readonly Func<byte[], Task>? _keepTrust;
         private readonly SemaphoreSlim _keepGate = new(1, 1);
         private readonly SemaphoreSlim _keepTrustGate = new(1, 1);
-        private int _trustDirty;
+        private int _trustChanges; // counted up by every change
+        private int _trustKept;    // the count at the last successful keep; guarded by _keepTrustGate
+        private readonly AsyncLocal<bool> _inKeep = new();
         private readonly HashSet<SwarmSession> _sessions = new();
         private SwarmRegistry? _kept;
 
@@ -291,49 +293,67 @@ namespace SpawnDev.Hive.Membership
         // RegistryVerifier.Accepted: runs on the accepting path (a handshake), so the keep runs elsewhere, one at a time, newest only.
         private void OnRegistryAccepted(SwarmRegistry registry)
         {
+            if (_keep != null) _ = Task.Run(KeepRegistryAsync);
+        }
+
+        private async Task KeepRegistryAsync()
+        {
             if (_keep == null) return;
-            _ = Task.Run(async () =>
+            await _keepGate.WaitAsync();
+            try
             {
-                await _keepGate.WaitAsync();
-                try
-                {
-                    var now = _verifier.Current; // the latest, not the one this was raised for
-                    if (now == null || ReferenceEquals(now, _kept)) return;
-                    await _keep(now.ToWire());
-                    _kept = now;
-                }
-                catch (Exception ex) { KeepRegistryFailed?.Invoke(ex); }
-                finally { _keepGate.Release(); }
-            });
+                var now = _verifier.Current; // the latest, not the one this was raised for
+                if (now == null || ReferenceEquals(now, _kept)) return;
+                _inKeep.Value = true;
+                await _keep(now.ToWire());
+                _kept = now;
+            }
+            catch (Exception ex) { KeepRegistryFailed?.Invoke(ex); }
+            finally { _keepGate.Release(); }
         }
 
         // RegistryVerifier.TrustStateChanged: like OnRegistryAccepted, off the accepting path and one at a time. Changes that arrive
         // while a keep runs collapse into one more keep, which exports the state as it is THEN (always the latest).
         private void OnTrustStateChanged()
         {
-            if (_keepTrust == null) return;
-            if (Interlocked.Exchange(ref _trustDirty, 1) == 1) return; // a keep is already queued; it will export the latest
-            _ = Task.Run(async () =>
-            {
-                await _keepTrustGate.WaitAsync();
-                try
-                {
-                    Interlocked.Exchange(ref _trustDirty, 0);
-                    await _keepTrust(_verifier.ExportTrustState());
-                }
-                catch (Exception ex) { KeepTrustStateFailed?.Invoke(ex); }
-                finally { _keepTrustGate.Release(); }
-            });
+            Interlocked.Increment(ref _trustChanges);
+            if (_keepTrust != null) _ = Task.Run(KeepTrustAsync);
         }
 
-        /// <inheritdoc/>
+        private async Task KeepTrustAsync()
+        {
+            if (_keepTrust == null) return;
+            await _keepTrustGate.WaitAsync();
+            try
+            {
+                var changes = Volatile.Read(ref _trustChanges); // before the export: a change after it needs another keep
+                if (changes == _trustKept) return;
+                _inKeep.Value = true;
+                await _keepTrust(_verifier.ExportTrustState());
+                _trustKept = changes; // only now: what could not be kept is tried again with the next change, or at the end
+            }
+            catch (Exception ex) { KeepTrustStateFailed?.Invoke(ex); }
+            finally { _keepTrustGate.Release(); }
+        }
+
+        /// <summary>
+        /// Leaves the hive. Returns after the last registry and trust state were kept (<see cref="HiveMemberOptions.KeepRegistry"/>,
+        /// <see cref="HiveMemberOptions.KeepTrustState"/>), so what changed just before, e.g. by <see cref="ResolveConflictAsync"/>, is
+        /// there at the next start. Called from inside one of the two, it does not wait for them.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
-            _verifier.Accepted -= OnRegistryAccepted;
-            _verifier.TrustStateChanged -= OnTrustStateChanged;
             Node.Dispose();
             Coordinator.Dispose();
-            await _connector.DisposeAsync();
+            try { await _connector.DisposeAsync(); }
+            finally
+            {
+                // After the sessions: until they are closed a peer can still bring a newer registry.
+                _verifier.Accepted -= OnRegistryAccepted;
+                _verifier.TrustStateChanged -= OnTrustStateChanged;
+                var kept = Task.WhenAll(KeepRegistryAsync(), KeepTrustAsync());
+                if (!_inKeep.Value) await kept; // from inside a keep this would wait for itself
+            }
         }
     }
 }

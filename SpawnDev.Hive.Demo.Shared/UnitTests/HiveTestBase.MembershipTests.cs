@@ -99,6 +99,70 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         }
 
         /// <summary>
+        /// Worf, 2026-12-27: a person settled a conflict, the app then left the hive, and at the next start the conflict was there again: the keep
+        /// ran on another thread and nobody waited for it. When DisposeAsync returns, the last registry and trust state are kept.
+        /// </summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_Dispose_WaitsForTheLastKeep()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            byte[]? registry = null, trust = null;
+            // A store that takes its time, as a disk or IndexedDB on a busy device does.
+            var m = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                new HiveMemberOptions
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    KeepRegistry = async w => { await Task.Delay(300); registry = w; },
+                    KeepTrustState = async w => { await Task.Delay(300); trust = w; },
+                });
+            var second = await h.Registry(2);
+            Expect(await m.AcceptRegistryAsync(second) == RegistryDecision.Accepted, "the member refused the newer registry");
+            await m.DisposeAsync();
+            Expect(registry != null && registry.AsSpan().SequenceEqual(second), $"the registry accepted just before the end was {(registry == null ? "not kept" : "kept as another one")}");
+            Expect(trust != null, "no trust state was kept");
+            var next = await RegistryVerifier.RestoreAsync(Crypto, h.HiveId, trust!);
+            Expect(next.Current?.Seq == 2, $"the kept trust state is at registry {next.Current?.Seq}, expected 2");
+        }
+
+        /// <summary>A trust state that could not be kept is not forgotten: the end of the membership tries once more, without a new change.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_Dispose_KeepsWhatFailedBefore()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            byte[]? trust = null;
+            int calls = 0, failed = 0;
+            var m = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                new HiveMemberOptions
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    OnMember = x => x.KeepTrustStateFailed += _ => Interlocked.Increment(ref failed),
+                    KeepTrustState = w => Interlocked.Increment(ref calls) == 1 ? Task.FromException(new IOException("the disk is full")) : Task.FromResult(trust = w),
+                });
+            var by = DateTime.UtcNow.AddSeconds(5);
+            while (Volatile.Read(ref failed) == 0 && DateTime.UtcNow < by) await Task.Delay(20);
+            Expect(failed == 1 && trust == null, $"setup: expected one failed keep and nothing kept, got {failed} failed");
+            await m.DisposeAsync();
+            Expect(calls == 2 && trust != null, $"the state that could not be kept was {(trust == null ? "lost" : "kept")} after {calls} call(s), expected kept with the second");
+        }
+
+        /// <summary>An app that leaves from inside a keep (the new registry no longer names this device) does not wait for itself.</summary>
+        [TestMethod(Timeout = 60_000)]
+        public async Task Member_DisposedInsideAKeep_Ends()
+        {
+            var h = await NewMembershipHiveAsync("A");
+            HiveMember? m = null;
+            var left = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            m = await HiveMember.StartAsync(Crypto, new HiveMembership(h.Keys[0], h.Root.PublicKey, h.HiveId, await h.Registry(1), TrackerUrl), null,
+                new HiveMemberOptions
+                {
+                    ConfigureSocket = TrackerSocketOptions,
+                    KeepRegistry = async _ => { await m!.DisposeAsync(); left.TrySetResult(); },
+                });
+            Expect(await m.AcceptRegistryAsync(await h.Registry(2)) == RegistryDecision.Accepted, "the member refused the newer registry");
+            Expect(await Task.WhenAny(left.Task, Task.Delay(15_000)) == left.Task, "DisposeAsync inside KeepRegistry did not return within 15 s: it waits for itself");
+        }
+
+        /// <summary>
         /// HiveMemberOptions.OnMember (Worf, 2026-12-25): an app gets the member before it starts, so an event that is raised once cannot come before
         /// its handler. The mark for "before": the tracker offers no TURN, and the member says so while it starts.
         /// </summary>

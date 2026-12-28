@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.14-local.1
+
+- **Fix: what changed just before a member was disposed could be lost.** `HiveMember.DisposeAsync` did not wait for `KeepTrustState` and
+  `KeepRegistry`, so a conflict a person had just settled could be there again at the next start. Now both have ended when it returns.
+- A trust state that could not be kept (`KeepTrustStateFailed`) is tried again when the member is disposed, not only with the next change.
+
 ## 0.3.13 (2026-12-27)
 
 - **Fix (desktop): devices on a busy computer lost packets and sometimes their connection** (SpawnDev.Swarm 0.3.18 -> 0.3.21, SpawnDev.RTC 2.5.24).
