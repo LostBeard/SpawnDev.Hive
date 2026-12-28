@@ -23,7 +23,7 @@ The model arrives faster, and the progress line says "from Gaming PC" instead of
 |---|---|---|
 | 1. Ask and send | SpawnDev.Hive | `HiveFiles`: who has this id, read from byte N, stop. New messages 0x410 to 0x413. Devices with an older version ignore them (they reserve 0x400 to 0x4FF); the feature list of the advert says who can do it |
 | 2. A second source | SpawnDev.ILGPU.ML | Both downloaders (`HttpClientModelSource`, `HttpModelDownloader`) resume at any byte and retry from the last one that is safely stored. They get one hook: "a stream for this id from byte N, or null". Null, slow or broken: the internet, from the same byte |
-| 3. Connect the two | SpawnDev.AI.Hive | Offers what the model store holds complete and with a content id; gives the hook to the model source. In a browser the engine lives in a worker and the connection in the page: pieces are handed over (transferred), not copied |
+| 3. Connect the two | SpawnDev.AI.Hive | Offers what the model store holds complete and rule 0 allows; gives the hook to the model source. In a browser the engine lives in a worker and the connection in the page: pieces are handed over (transferred), not copied |
 | 4. The switch and the words | BrainSpawn | Lending covers it; "from <device>" in the progress |
 
 WebTorrent is not needed. Its strengths are many unknown peers and pieces in any order. Here there are a few known devices with an encrypted connection that exists
@@ -31,6 +31,9 @@ already, and a downloader that wants the bytes in order.
 
 ### Rules
 
+0. **Only what everybody can download anyway.** A file is offered only when its sha256 is one that models.spawndev.com, Hugging Face or Ollama's registry publishes, and the app
+   lists it. A model that learned from an assistant's chats (`ModelInfo.Private`, `ModelInfo.Taught` in BrainSpawn) and files from the user's own folders are never offered, and a
+   request for one gets the same answer as a request for something unknown. A test has to show it for both. (Worf, 2026-12-28)
 1. **Right bytes.** The desktop checks the sha256 of the whole file before it is used, and removes a wrong one (it does today). Then the internet is asked, and that device
    is not asked for this file again. A browser cannot do that for files of several GB (its SHA-256 takes the whole file at once), and today it does not. So the sender
    gives a list of hashes, one for every 16 MB, made when the file was checked, and the browser checks each piece. That also finds a file that went bad on the sender's disk.
@@ -58,6 +61,6 @@ Splitting one model over several devices, models of people outside the hive, fil
 
 ## Open questions
 
-- Worf: does lending cover giving models, or do users want a switch of its own?
+- Worf: answered 2026-12-28, lending covers it, no switch of its own.
 - Tuvok: is the hook right as a property of the two sources, or should it be a source of its own around them?
 - Data: models from Ollama's registry carry a sha256 as well. Does the desktop's store keep it as a content id?
