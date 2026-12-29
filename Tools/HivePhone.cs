@@ -5,11 +5,12 @@
 // A real phone in a hive with two devices here, over the internet: how soon do the others notice that it is gone, and how soon is it back? The phone is one of
 // BrowserStack's. It loads the page /phone of SpawnDev.Hive.Demo from this computer (through BrowserStack's tunnel), and meets the others through the tracker of the hub.
 //   dotnet run Tools/HivePhone.cs <wwwroot of the published demo> [steps=join,tab10,tab60,home60,lock60,offline10,offline40,airplane40] [phone="Samsung Galaxy S25;15.0"]
+//   stayN     the page stays in front for N seconds: how often is the phone lost all the same?
 //   tabN      another tab is in front for N seconds
 //   homeN     the home screen is in front
 //   lockN     the screen is off
 //   offlineN  the phone has no network
-//   airplaneN the phone is in airplane mode
+//   airplaneN the phone is in airplane mode (not on Galaxy S22, S25, Pixel 8, 9, OnePlus 11R: BrowserStack refuses it. And "offline" stops the page's requests only, not WebRTC.)
 // Credentials: BROWSERSTACK_USERNAME and BROWSERSTACK_ACCESS_KEY, of this process or of this Windows user. BROWSERSTACK_LOCAL: the program of the tunnel. None of them is ever printed.
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -113,6 +114,13 @@ try
                 if (gone is null && here.All(h => h.Lost > from)) gone = (here.Max(h => h.Lost) - away).TotalSeconds;
                 if ((int)(DateTimeOffset.UtcNow - away).TotalSeconds % 30 == 29) await web.AwakeAsync(name);   // a session with nothing to do ends
                 await Task.Delay(100);
+            }
+            if (name == "stay")
+            {
+                var lost = here.Sum(h => h.Log.Count(l => l.At > from && l.What.StartsWith("lost")));
+                Console.WriteLine($"PHONE {step,-11} lost {lost} times by the {here.Count} here, {(here.All(h => h.Sees > h.Lost) ? "there at the end" : "NOT there at the end")}");
+                failed |= lost > 0;
+                continue;
             }
             var back = DateTimeOffset.UtcNow;
             await web.ReturnAsync(name);
@@ -267,6 +275,7 @@ sealed class Phone : IAsyncDisposable
     {
         switch (how)
         {
+            case "stay": break;
             case "tab":
                 _other = (await PostAsync("window/new", new { type = "tab" })).GetProperty("handle").GetString();
                 await PostAsync("window", new { handle = _other });
@@ -305,7 +314,13 @@ sealed class Phone : IAsyncDisposable
     }
 
     /// <summary>Says something to the session without touching the page.</summary>
-    public async Task AwakeAsync(string how) { await HubAsync(HttpMethod.Get, $"session/{_session}/timeouts", null); await Task.Delay(1000); }
+    public async Task AwakeAsync(string how)
+    {
+        // "stay" is somebody who uses the phone: its screen stays on. One request that fails does not end a run of an hour.
+        try { if (how == "stay") await KeyAsync(224); else await HubAsync(HttpMethod.Get, $"session/{_session}/timeouts", null); }
+        catch (Exception ex) when (how == "stay") { Console.WriteLine($"    {DateTime.Now:HH:mm:ss} BrowserStack: {ex.Message}"); }
+        await Task.Delay(1000);
+    }
 
     public async ValueTask DisposeAsync()
     {
