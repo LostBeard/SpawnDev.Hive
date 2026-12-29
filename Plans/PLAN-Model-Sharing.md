@@ -1,6 +1,6 @@
 # Devices of a hive give each other their models
 
-Design by Seven, 2026-12-28. Part 1 is built and tested (2026-12-29, `SpawnDev.Hive/Files`, 0.3.18-local.2); step 1 is still to be measured. For review by Worf (BrainSpawn), Tuvok (SpawnDev.ILGPU.ML) and Data (SpawnDev.AI). Replaces the idea for M6 in `PLAN-Hive.md`.
+Design by Seven, 2026-12-28. Part 1 is built and tested (2026-12-29, `SpawnDev.Hive/Files`, 0.3.18-local.2); step 1 is measured: 21.7 MB/s as a file, 21.2 as the bare connection, from a laptop on Wi-Fi (link 433 Mbit/s) to a PC on cable, `Tools/HiveBulk.cs`; a short message beside it took 46 ms (median) instead of 7. Two PCs on cable are not measured. For review by Worf (BrainSpawn), Tuvok (SpawnDev.ILGPU.ML) and Data (SpawnDev.AI). Replaces the idea for M6 in `PLAN-Hive.md`.
 
 ## Why
 
