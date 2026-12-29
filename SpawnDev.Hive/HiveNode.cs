@@ -621,7 +621,12 @@ namespace SpawnDev.Hive
         private readonly Dictionary<string, HiveAdvert> _adverts = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HiveDemandReport Report, long At)> _reports = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Peer, string Skill), long> _unusable = new();
-        private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt, long Budget)> _pending = new();
+        private readonly Dictionary<(string Peer, string Skill, HiveDirectiveKind Kind), (byte[] Id, long SentAt, long Budget, IReadOnlyList<string>? MayEvict)> _pending = new();
+        // (peer, skill) pairs whose Load was refused though the plan had named models to drop for it: a request came to one of them after the
+        // advert the plan was made from. Those models count as in use until the peer's next advert, so the place is kept for the skill and the
+        // Load is sent again once they are idle. After RoomRefusals in a row the pair is unusable for RetryAfter, like any other refusal.
+        private readonly Dictionary<(string Peer, string Skill), (int Times, bool Waiting, IReadOnlyList<string> Models)> _roomRefused = new();
+        private const int RoomRefusals = 3;
         // (peer, skill) pairs whose pending Load the peer has acknowledged receiving (a Progress ack). A placed pair with a pending Load
         // NOT in this set is left out of the broadcast placement until it is.
         private readonly HashSet<(string Peer, string Skill)> _loadReceived = new();
@@ -664,6 +669,7 @@ namespace SpawnDev.Hive
             {
                 if (!_coordinator.IsCoordinator) return;
                 _adverts[from] = a;
+                foreach (var k in _roomRefused.Keys.Where(k => k.Peer == from).ToList()) _roomRefused[k] = _roomRefused[k] with { Waiting = false };
                 _planDirty = true;
             }
         }
@@ -717,8 +723,14 @@ namespace SpawnDev.Hive
                         // that has not seen the echo yet clears its mark.
                         if (a.Status == HiveAckStatus.Ready && _staleReported.TryGetValue((k.Peer, k.Skill), out var sr)) _staleReported[(k.Peer, k.Skill)] = sr with { Resolved = true };
                     }
+                    var refusals = _roomRefused.TryGetValue((from, k.Skill), out var rr) ? rr.Times + 1 : 1;
+                    if (k.Kind == HiveDirectiveKind.Load) _roomRefused.Remove((from, k.Skill));
+                    // Refused because the models to drop are in use: until 0.3.17 this made the pair unusable too, so the place was given back
+                    // and another device dropped its model for the skill, though this one was free a moment later.
+                    if (a.Status == HiveAckStatus.Refused && k.Kind == HiveDirectiveKind.Load && v.MayEvict is { Count: > 0 } && refusals < RoomRefusals)
+                        _roomRefused[(from, k.Skill)] = (refusals, true, v.MayEvict);
                     // Failed, Refused, or a status from a newer peer this member does not know: do not use that pair for a while.
-                    if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
+                    else if (a.Status != HiveAckStatus.Ready) _unusable[(from, k.Skill)] = Now + (long)_o.RetryAfter.TotalMilliseconds;
                     // An applied SetBudget changes the host's budget now; its next advert may arrive after the next plan, which would
                     // otherwise see the old budget and send the same SetBudget again.
                     else if (k.Kind == HiveDirectiveKind.SetBudget && _adverts.TryGetValue(from, out var adv)) _adverts[from] = adv with { BudgetBytes = v.Budget };
@@ -739,7 +751,7 @@ namespace SpawnDev.Hive
                 {
                     _term = term; _planSeq = 0; _termReady = false; _termStarted = now;
                     _onlineSince.Clear(); _partialViewExpiredRaised = false;
-                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _assigned.Clear(); _broadcastDirty = false;
+                    _adverts.Clear(); _pending.Clear(); _loadReceived.Clear(); _staleReported.Clear(); _assigned.Clear(); _roomRefused.Clear(); _broadcastDirty = false;
                     _currentPlacement = _placement?.Placement ?? new Dictionary<string, IReadOnlyList<string>>();
                     _currentSeconds = _placement?.SecondsPerRequest;
                     _currentReady = _placement?.ReadySeconds;
@@ -813,6 +825,7 @@ namespace SpawnDev.Hive
                 _nextPlan = now + (long)_o.PlanInterval.TotalMilliseconds;
                 foreach (var k in _unusable.Where(u => u.Value <= now).Select(u => u.Key).ToList()) _unusable.Remove(k);
                 foreach (var k in _pending.Where(p => now - p.Value.SentAt > (long)_o.DirectiveResendAfter.TotalMilliseconds).Select(p => p.Key).ToList()) _pending.Remove(k);
+                foreach (var k in _roomRefused.Keys.Where(k => !online.Contains(k.Peer)).ToList()) _roomRefused.Remove(k);
                 var cutoff = now - (long)_o.DemandWindow.TotalMilliseconds;
                 foreach (var k in _reports.Where(r => r.Value.At < cutoff || !online.Contains(r.Key)).Select(r => r.Key).ToList()) _reports.Remove(k);
 
@@ -828,6 +841,8 @@ namespace SpawnDev.Hive
                     var resident = a.Resident;
                     var staleModels = _staleReported.Where(s => s.Key.Peer == id && !s.Value.Resolved).Select(s => s.Key).SelectMany(k => modelsOf.TryGetValue(k.Skill, out var ms) ? ms : new HashSet<string> { k.Skill }).ToHashSet(StringComparer.Ordinal);
                     if (staleModels.Count > 0) resident = resident.Where(r => !staleModels.Contains(r.Key)).ToList();
+                    var inUse = _roomRefused.Where(r => r.Key.Peer == id && r.Value.Waiting).SelectMany(r => r.Value.Models).ToHashSet(StringComparer.Ordinal);
+                    if (inUse.Count > 0) resident = resident.Select(r => inUse.Contains(r.Key) && r.Leases == 0 ? r with { Leases = 1 } : r).ToList();
                     foreach (var pair in _assigned.Keys.Where(k => k.Peer == id).ToList())
                     {
                         if (!skillOf.TryGetValue(pair.Skill, out var sk)) continue; // no demand for it now: the plan may retire it
@@ -883,7 +898,7 @@ namespace SpawnDev.Hive
                     if (_pending.ContainsKey(key)) continue; // already sent and not answered: wait
                     var id = Guid.NewGuid().ToByteArray();
                     var loadSkill = d.Kind == HiveDirectiveKind.Load && skills.TryGetValue(d.SkillKey, out var s) ? s : null;
-                    _pending[key] = (id, now, d.BudgetBytes);
+                    _pending[key] = (id, now, d.BudgetBytes, d.MayEvict);
                     sends.Add((d.PeerId, new HiveDirectiveMessage(term, _planSeq, id, d.Kind, d.SkillKey, d.Models, loadSkill, d.MayEvict, d.BudgetBytes)));
                 }
                 _currentPlacement = result.Placement;

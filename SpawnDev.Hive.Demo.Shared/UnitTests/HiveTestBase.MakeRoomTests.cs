@@ -153,7 +153,17 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         /// request of the busy one fails, the place is not taken back at once, and afterwards the busy skill gets its second device again.
         /// </summary>
         [TestMethod(Timeout = 120_000)]
-        public async Task MakeRoom_TwoDevices_BothSkillsServed()
+        public Task MakeRoom_TwoDevices_BothSkillsServed() => TwoDevicesAsync(null);
+
+        /// <summary>
+        /// The same, and a request of the busy skill reaches the chosen device just before its Load: the Load is refused, for the model to
+        /// be dropped is in use. The same device gets it again once that request is done. Until 0.3.17 it was unusable for 30 s after that,
+        /// got the busy skill back, and the other device dropped its model instead (seen once in a release gate, 2026-12-29).
+        /// </summary>
+        [TestMethod(Timeout = 120_000)]
+        public Task MakeRoom_RefusedWhileInUse_SameDeviceGetsItAgain() => TwoDevicesAsync(TimeSpan.FromMilliseconds(700));
+
+        private async Task TwoDevicesAsync(TimeSpan? inUse)
         {
             var root = await SwarmKey.GenerateAsync(Crypto);
             var hiveId = await SwarmKey.HiveIdAsync(Crypto, root.PublicKey);
@@ -195,11 +205,20 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                 bool ChatOnBoth() => g.Members.All(m => m.Node.Placement?.Placement.TryGetValue("chat", out var p) == true && p.Count == 2) && g.Members.All(m => m.Host.Served.GetValueOrDefault("chat") > 0);
                 await Until(ChatOnBoth, 20, "the busy skill is not on both devices");
                 var chatLoads = Loads("chat");
+                string? refusedBy = null;
+                if (inUse is TimeSpan t)
+                    foreach (var m in g.Members)
+                        m.Host.LoadArrives = (h, skill) => { if (skill == "image" && Interlocked.CompareExchange(ref refusedBy, m.Name, null) == null) h.Use("chat", t); };
 
                 var started = Environment.TickCount64;
                 var by = await RequestAsync(g, A, image, 50);
                 var took = Environment.TickCount64 - started;
                 Expect(took < 10_000, $"the second skill waited {took} ms for a place");
+                if (inUse != null)
+                {
+                    Expect(g.Members.Sum(m => m.Host.Refusals.Count(s => s == "image")) == 1, $"the Load was not refused once: A {A.Host.Refusals.Count}, B {B.Host.Refusals.Count}");
+                    Expect(by == refusedBy, $"{refusedBy} was in use for {inUse.Value.TotalMilliseconds:0} ms, and {by} dropped its model instead");
+                }
                 Expect(Loads("image") == 1, $"image was loaded {Loads("image")} times");
 
                 await Task.Delay(7000); // 4 s of demand, and 3 of the 6 s after it

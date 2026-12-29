@@ -69,8 +69,26 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         public List<string> Evictions { get; } = new();
         /// <summary>Requests served, by skill.</summary>
         public Dictionary<string, int> Served { get; } = new(StringComparer.Ordinal);
-        /// <summary>Loads asked for, by skill.</summary>
+        /// <summary>Loads carried out, by skill.</summary>
         public List<string> Loads { get; } = new();
+        /// <summary>Loads refused for want of room, by skill.</summary>
+        public List<string> Refusals { get; } = new();
+        /// <summary>Called when a Load arrives, before it is looked at (tests: what happens just before it).</summary>
+        public Action<HiveTestHost, string>? LoadArrives { get; set; }
+
+        /// <summary>A request that uses the model for <paramref name="time"/>, beginning now.</summary>
+        public void Use(string modelKey, TimeSpan time)
+        {
+            Model m;
+            lock (_gate) { m = _resident[modelKey]; m.Leases++; }
+            Changed?.Invoke();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(time);
+                lock (_gate) { m.Leases--; m.LastUsed = Environment.TickCount64; }
+                Changed?.Invoke();
+            });
+        }
 
         /// <inheritdoc/>
         public event Action? Changed;
@@ -114,9 +132,9 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
         public async Task<HiveHostResult> LoadAsync(HiveSkill skill, IReadOnlyList<string> models, IReadOnlyList<string>? mayEvict, IProgress<double>? progress, CancellationToken cancellationToken)
         {
             List<string> added;
+            LoadArrives?.Invoke(this, skill.Key);
             lock (_gate)
             {
-                Loads.Add(skill.Key);
                 _skillModels[skill.Key] = skill.Models.Select(m => m.Key).ToArray();
                 var missing = skill.Models.Where(m => !_resident.ContainsKey(m.Key)).DistinctBy(m => m.Key).ToList();
                 var need = missing.Sum(m => m.Bytes) - (BudgetBytes - Used);
@@ -131,12 +149,14 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                     {
                         // Would have to drop more than allowed: name what it would need (the rest of the idle ones), drop nothing.
                         var needs = idle.Where(p => !drop.Contains(p.Key)).Select(p => p.Key).ToList();
+                        Refusals.Add(skill.Key);
                         return new HiveHostResult(HiveAckStatus.Refused, "over budget", needs);
                     }
                     foreach (var k in drop) { _resident.Remove(k); Evictions.Add(k); }
                 }
                 foreach (var m in missing) _resident[m.Key] = new Model { Bytes = m.Bytes, State = HiveModelState.Loading };
                 added = missing.Select(m => m.Key).ToList();
+                Loads.Add(skill.Key);
                 Note();
             }
             Changed?.Invoke();

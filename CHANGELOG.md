@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.18 (not released)
+
+- **A device that refuses a load because the model it should drop is in use at that moment gets the load again once it is idle.** It was left out for 30 seconds,
+  got its old model back, and another device dropped its own instead.
+
 ## 0.3.17 (2026-12-29)
 
 SpawnDev.Swarm 0.3.24 -> 0.3.25, with SpawnDev.RTC 2.5.28:
