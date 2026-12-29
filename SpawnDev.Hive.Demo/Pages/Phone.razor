@@ -1,0 +1,91 @@
+@page "/phone"
+@using System.Collections.Concurrent
+@using System.Text.Json
+@using SpawnDev.Hive.Membership
+@using SpawnDev.RTC
+@using SpawnDev.SpawnJS
+@using SpawnDev.SpawnJS.Cryptography
+@using SpawnDev.SpawnJS.JSObjects
+@using SpawnDev.Swarm.Identity
+@using SpawnDev.Swarm.Registry
+@using SpawnDev.Swarm.Transport
+@implements IAsyncDisposable
+@inject BrowserWASMCrypto Crypto
+
+<PageTitle>Hive on a phone</PageTitle>
+<h1>Hive on a phone</h1>
+<p>A test page: Tools/HivePhone.cs drives it on a real phone, and measures how soon the others notice that the phone is gone and that it is back.</p>
+<p id="key" style="overflow-wrap: anywhere">@(_key is null ? "" : Convert.ToHexString(_key.PublicKey))</p>
+<textarea id="hive" @bind="_text" style="width: 100%"></textarea>
+<button id="start" @onclick="StartAsync">Join</button>
+<pre id="log" style="white-space: pre-wrap">@_log</pre>
+
+@code {
+    sealed record HiveText(byte[] Root, byte[] Id, byte[] Registry, string Tracker);
+    const ushort Ask = 0x600, Offer = 0x601;
+    readonly ConcurrentDictionary<string, SwarmSession> _sessions = new();
+    SwarmKey? _key;
+    HiveMember? _member;
+    Window? _window;
+    Document? _document;
+    string? _text;
+    string _log = "";
+
+    protected override async Task OnInitializedAsync()
+    {
+        _window = SpawnJSRuntime.Instance.WindowThis!;
+        _document = _window.Document!;
+        _document.OnVisibilityChange += OnVisibility;
+        _window.OnOnline += OnOnline;
+        _window.OnOffline += OnOffline;
+        _key = await SwarmKey.GenerateAsync(Crypto);
+    }
+
+    void OnVisibility(Event e) { using (e) Tell("page " + _document!.VisibilityState); }
+    void OnOnline(Event e) { using (e) Tell("page online"); }
+    void OnOffline(Event e) { using (e) Tell("page offline"); }
+
+    void Tell(string what)
+    {
+        _log += $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} {what}\n";
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    async Task StartAsync()
+    {
+        try
+        {
+            var hive = JsonSerializer.Deserialize<HiveText>(_text!)!;
+            _member = await HiveMember.StartAsync(Crypto, new HiveMembership(_key!, hive.Root, hive.Id, hive.Registry, hive.Tracker), null,
+                new HiveMemberOptions { OnSession = Meet, UseTrackerTurn = true });
+            Tell("started");
+        }
+        catch (Exception ex) { Tell("error " + ex.Message); }
+    }
+
+    // As an app does it: the other one is there once it has answered.
+    void Meet(SwarmSession session)
+    {
+        var peer = Convert.ToHexString(session.PeerDevicePublicKey);
+        session.ReserveRange(0x600, 0x6FF);
+        session.Register(Ask, SwarmRole.Worker, _ => session.SendAsync(Offer, new byte[4096]));
+        session.Register(Offer, SwarmRole.Worker, _ => { _sessions[peer] = session; Tell("sees " + peer[..8]); return Task.CompletedTask; });
+        _ = session.Closed.ContinueWith(reason => { if (_sessions.TryRemove(new(peer, session))) Tell($"lost {peer[..8]} ({reason.Result} {session.CloseDetail})"); });
+        _ = AskAsync(session);
+    }
+
+    static async Task AskAsync(SwarmSession session)
+    {
+        for (var i = 0; i < 500 && !session.Closed.IsCompleted; i++)   // the session starts after Meet
+        {
+            try { await session.SendAsync(Ask, new byte[16]); return; } catch { await Task.Delay(10); }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_document is not null) { _document.OnVisibilityChange -= OnVisibility; _document.Dispose(); }
+        if (_window is not null) { _window.OnOnline -= OnOnline; _window.OnOffline -= OnOffline; _window.Dispose(); }
+        if (_member is not null) await _member.DisposeAsync();
+    }
+}

@@ -20,6 +20,8 @@
 		<PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.16" />
 		<PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.16" PrivateAssets="all" />
 		<PackageReference Include="SpawnDev.SpawnJS" Version="3.0.22" />
+		<!-- To try a hive on another SpawnDev.RTC than the one Swarm asks for: -p:RtcVersion=... (Tools/HivePhone.cs) -->
+		<PackageReference Include="SpawnDev.RTC" Version="$(RtcVersion)" Condition="'$(RtcVersion)' != ''" />
 	</ItemGroup>
 
 	<ItemGroup>
