@@ -1,5 +1,5 @@
 #:sdk Microsoft.NET.Sdk.Web
-#:package SpawnDev.Hive@0.3.16
+#:package SpawnDev.Hive@0.3.17
 #:package SpawnDev.RTC.Server@2.5.27
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true

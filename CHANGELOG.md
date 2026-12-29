@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.17 (not released)
+## 0.3.17 (2026-12-29)
 
 SpawnDev.Swarm 0.3.24 -> 0.3.25, with SpawnDev.RTC 2.5.28:
 
