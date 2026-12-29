@@ -195,6 +195,14 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
                     if (DateTime.UtcNow > meshBy) throw new Exception($"the mesh did not form within 60 s: {string.Join(",", names.Select(n => $"{n}:{sessionCount.GetValueOrDefault(n)}"))}");
                     await Task.Delay(200);
                 }
+                // Each member can say how it reaches each other one: directly here, all are on one PC.
+                foreach (var m in g.Members)
+                {
+                    var routes = await m.Node.GetRoutesAsync();
+                    var others = g.Members.Where(o => o != m).Select(o => o.Node.SelfId).OrderBy(s => s, StringComparer.Ordinal);
+                    Expect(routes.Keys.OrderBy(s => s, StringComparer.Ordinal).SequenceEqual(others), $"{m.Name} has routes to {string.Join(",", routes.Keys)}");
+                    Expect(routes.Values.All(r => r is { IsRelayed: false }), $"{m.Name}'s routes: {string.Join(", ", routes.Values.Select(r => r?.ToString() ?? "none"))}");
+                }
                 var skills = new[] { new HiveSkill("s1", new[] { new HiveModel("s1", 6 * GBx) }), new HiveSkill("s2", new[] { new HiveModel("s2", 6 * GBx) }) };
                 // Sessions form through the tracker; the first picks wait for them and for the first placement.
                 // Every member asks for BOTH skills (member and skill indices must not move together, or a placement that happens to

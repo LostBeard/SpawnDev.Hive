@@ -1,6 +1,6 @@
 # Devices of a hive give each other their models
 
-Design by Seven, 2026-12-28. Nothing is built. For review by Worf (BrainSpawn), Tuvok (SpawnDev.ILGPU.ML) and Data (SpawnDev.AI). Replaces the idea for M6 in `PLAN-Hive.md`.
+Design by Seven, 2026-12-28. Part 1 is built and tested (2026-12-29, `SpawnDev.Hive/Files`, 0.3.18-local.2); step 1 is still to be measured. For review by Worf (BrainSpawn), Tuvok (SpawnDev.ILGPU.ML) and Data (SpawnDev.AI). Replaces the idea for M6 in `PLAN-Hive.md`.
 
 ## Why
 
@@ -28,6 +28,11 @@ The model arrives faster, and the progress line says "from Gaming PC" instead of
 
 WebTorrent is not needed. Its strengths are many unknown peers and pieces in any order. Here there are a few known devices with an encrypted connection that exists
 already, and a downloader that wants the bytes in order.
+
+**How part 1 does it (2026-12-29).** A device asks all others at once and allows them no byte yet; the first that says yes may send 4 MB, the others are told to stop, and the reader
+allows more as it reads. So asking costs a device nothing but opening the file, and a slow disk on the receiving side holds up only the file: the bulk channel's own window would
+hold up the pictures and long answers of a chat with it. The feature list of the advert is not used, as adverts go to the coordinator only: an older device does not answer, and the
+question ends after 2 s. The bytes are not checked in Hive; the downloader does that (rule 1) and calls `HiveFiles.Reject` for a device that gave wrong ones.
 
 ### Rules
 

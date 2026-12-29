@@ -89,6 +89,11 @@ namespace SpawnDev.Hive.Membership
         /// </summary>
         public Action<HiveMember>? OnMember { get; init; }
 
+        /// <summary>
+        /// The files this device gives to the others of its hive (<see cref="Files.HiveFiles.Offer"/>, which can also be set later). Null gives nothing.
+        /// </summary>
+        public Func<Files.HiveFileId, CancellationToken, Task<Files.HiveFileReader?>>? OfferFile { get; init; }
+
         /// <summary>Socket options for the tracker connection (e.g. pinning a self-hosted tracker's certificate), or null.</summary>
         public Action<System.Net.WebSockets.ClientWebSocketOptions>? ConfigureSocket { get; init; }
 
@@ -140,6 +145,9 @@ namespace SpawnDev.Hive.Membership
 
         /// <summary>This member's Hive node (router, coordinator role, host agent).</summary>
         public HiveNode Node { get; }
+
+        /// <summary>Gets files from the other devices, and gives them those that this one offers.</summary>
+        public Files.HiveFiles Files { get; } = new();
 
         /// <summary>This device's id in the hive (its public key, lower-case hex).</summary>
         public string DeviceId { get; }
@@ -260,6 +268,7 @@ namespace SpawnDev.Hive.Membership
                 {
                     coordinator.Attach(session);
                     node.Attach(session);
+                    member!.Files.Attach(session);
                     o.OnSession?.Invoke(session);
                     lock (member!._sessions) member._sessions.Add(session);
                     _ = session.Closed.ContinueWith(_ =>
@@ -274,6 +283,7 @@ namespace SpawnDev.Hive.Membership
             };
             if (o.OnTurnWarning != null) connector.TurnWarning += o.OnTurnWarning;
             member = new HiveMember(connector, coordinator, node, verifier, o.KeepRegistry, o.KeepTrustState, Convert.ToHexString(membership.DeviceKey.PublicKey).ToLowerInvariant());
+            member.Files.Offer = o.OfferFile;
             verifier.Accepted += member.OnRegistryAccepted;
             verifier.TrustStateChanged += member.OnTrustStateChanged;
             o.OnMember?.Invoke(member);

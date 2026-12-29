@@ -4,6 +4,9 @@
 
 - **A device that refuses a load because the model it should drop is in use at that moment gets the load again once it is idle.** It was left out for 30 seconds,
   got its old model back, and another device dropped its own instead.
+- **`HiveNode.GetRoutesAsync()`**: how each connected device is reached, directly or through a relay, by peer id.
+- **Devices of a hive can give each other files,** such as models (`HiveMember.Files`): by content id, from any byte, only what the app offers, only over a direct
+  connection. Devices with an older version are not disturbed. Nothing is given unless the app sets `OfferFile`.
 
 ## 0.3.17 (2026-12-29)
 

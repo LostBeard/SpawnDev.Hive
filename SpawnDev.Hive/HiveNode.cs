@@ -243,6 +243,23 @@ namespace SpawnDev.Hive
             lock (_gate) return _sessions.Where(p => !p.Value.Closed.IsCompleted).Select(p => p.Key).Append(SelfId).Distinct(StringComparer.Ordinal).OrderBy(p => p, StringComparer.Ordinal).ToList();
         }
 
+        /// <summary>
+        /// How the data of each connected device travels, by peer id: <see cref="SpawnDev.RTC.RTCSelectedRoute.IsRelayed"/> says whether it goes through a
+        /// TURN relay. The value is null for a device whose connection has no route (it is just ending). A route can change while a connection is open: ask
+        /// again to show the present one.
+        /// </summary>
+        public async Task<IReadOnlyDictionary<string, SpawnDev.RTC.RTCSelectedRoute?>> GetRoutesAsync()
+        {
+            KeyValuePair<string, SwarmSession>[] open;
+            lock (_gate) open = _sessions.Where(p => !p.Value.Closed.IsCompleted).ToArray();
+            var routes = await Task.WhenAll(open.Select(async p =>
+            {
+                try { return await p.Value.GetSelectedRouteAsync(); }
+                catch { return null; } // closed meanwhile
+            }));
+            return open.Zip(routes).ToDictionary(x => x.First.Key, x => x.Second, StringComparer.Ordinal);
+        }
+
         // ---------------------------------------------------------------- peer agent
 
         private bool _advertDirty = true;

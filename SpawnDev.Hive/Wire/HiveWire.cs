@@ -21,6 +21,29 @@ namespace SpawnDev.Hive.Wire
         public const ushort Placement = 0x405;
         /// <summary>A new coordinator to all: send an advert now.</summary>
         public const ushort AdvertRequest = 0x406;
+        /// <summary>Do you give this file, from this byte on? (<see cref="Files.HiveFiles"/>)</summary>
+        public const ushort FileAsk = 0x410;
+        /// <summary>The answer, or later that the transfer has ended early.</summary>
+        public const ushort FileAnswer = 0x411;
+        /// <summary>Bytes of a file, on the bulk channel: the request's id (16), their offset (I64), then the bytes. No tag and no extension list, so a browser sends them as they are.</summary>
+        public const ushort FilePiece = 0x412;
+        /// <summary>The sender may send up to this byte; 0: stop.</summary>
+        public const ushort FileCredit = 0x413;
+    }
+
+    /// <summary>What a device says to a request for a file.</summary>
+    public enum HiveFileStatus
+    {
+        /// <summary>It gives the file, as soon as it may send.</summary>
+        Ok,
+        /// <summary>It does not give this file, for whatever reason.</summary>
+        Unknown,
+        /// <summary>It is giving a file to another device.</summary>
+        Busy,
+        /// <summary>The connection goes through a relay, or it cannot tell.</summary>
+        NotDirect,
+        /// <summary>It has stopped before the end.</summary>
+        Ended,
     }
 
     /// <summary>A peer's capability advert, with its live telemetry.</summary>
@@ -143,6 +166,9 @@ namespace SpawnDev.Hive.Wire
         private const string AckTag = "spawndev.hive/directive-ack/v2";
         private const string PlacementTag = "spawndev.hive/placement/v2";
         private const string AdvertRequestTag = "spawndev.hive/advert-request/v2";
+        private const string FileAskTag = "spawndev.hive/file-ask/v1";
+        private const string FileAnswerTag = "spawndev.hive/file-answer/v1";
+        private const string FileCreditTag = "spawndev.hive/file-credit/v1";
 
         // Fractional values travel as millionths, so encoding is exact and platform-independent.
         private static long Micro(double v) => double.IsFinite(v) ? (long)Math.Round(v * 1e6) : throw new ArgumentOutOfRangeException(nameof(v), "not finite");
@@ -379,6 +405,48 @@ namespace SpawnDev.Hive.Wire
             r.Extensions();
             r.End();
             return term;
+        }
+
+        private static Guid RequestId(CanonicalReader r) => r.Bytes() is { Length: 16 } id ? new Guid(id) : throw new CanonicalFormatException("A request id has 16 bytes.");
+
+        /// <summary>Encodes a request for a file.</summary>
+        public static byte[] EncodeFileAsk(Guid id, Files.HiveFileId file, long from) =>
+            new CanonicalWriter().Tag(FileAskTag).Bytes(id.ToByteArray()).String(file.ContentId).I64(file.Size).I64(from).Extensions(null).ToArray();
+
+        /// <summary>Decodes a request for a file. Its values are not checked here.</summary>
+        public static (Guid Id, Files.HiveFileId File, long From) DecodeFileAsk(ReadOnlyMemory<byte> data)
+        {
+            var r = Reader(data, FileAskTag);
+            var id = RequestId(r); var content = r.String(); var size = r.I64(); var from = r.I64();
+            r.Extensions();
+            r.End();
+            return (id, new Files.HiveFileId(content, size), from);
+        }
+
+        /// <summary>Encodes the answer to a request for a file.</summary>
+        public static byte[] EncodeFileAnswer(Guid id, HiveFileStatus status) => new CanonicalWriter().Tag(FileAnswerTag).Bytes(id.ToByteArray()).U8((byte)status).Extensions(null).ToArray();
+
+        /// <summary>Decodes the answer to a request for a file. A status this version does not know counts as <see cref="HiveFileStatus.Ended"/>.</summary>
+        public static (Guid Id, HiveFileStatus Status) DecodeFileAnswer(ReadOnlyMemory<byte> data)
+        {
+            var r = Reader(data, FileAnswerTag);
+            var id = RequestId(r); var status = r.U8();
+            r.Extensions();
+            r.End();
+            return (id, status <= (byte)HiveFileStatus.Ended ? (HiveFileStatus)status : HiveFileStatus.Ended);
+        }
+
+        /// <summary>Encodes how far a sender may send.</summary>
+        public static byte[] EncodeFileCredit(Guid id, long upTo) => new CanonicalWriter().Tag(FileCreditTag).Bytes(id.ToByteArray()).I64(upTo).Extensions(null).ToArray();
+
+        /// <summary>Decodes how far a sender may send; 0 is stop.</summary>
+        public static (Guid Id, long UpTo) DecodeFileCredit(ReadOnlyMemory<byte> data)
+        {
+            var r = Reader(data, FileCreditTag);
+            var id = RequestId(r); var upTo = r.I64();
+            r.Extensions();
+            r.End();
+            return upTo >= 0 ? (id, upTo) : throw new CanonicalFormatException("A negative credit.");
         }
     }
 }
