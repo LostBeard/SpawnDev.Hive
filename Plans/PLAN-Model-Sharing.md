@@ -41,7 +41,8 @@ already, and a downloader that wants the bytes in order.
    by default, about 80 ms at 100 Mbit/s. To be measured with a chat running beside a transfer; if it can be felt, a smaller queue while an answer runs.
 3. **The faster source.** Ask the hive first. After 16 MB compare with what the internet gives (known from the last downloads, or a second request). Clearly slower: change over,
    from the same byte. Later both at once, which needs a store that takes pieces out of order.
-4. **Direct connections only.** A relayed one goes through the hub's TURN server and TJ's line: never for models.
+4. **Direct connections only.** A relayed one goes through the hub's TURN server and TJ's line: never for models. **Both devices have to say that it is direct**
+   (`RTCSelectedRoute.IsRelayed` is one side's view: a phone that came through the relay looked direct from here, 2026-12-28). When one of them cannot tell, it is not direct.
 5. **One reader at a time per sender**, others wait or take the internet. A sender that is generating slows down its reading.
 6. **Nothing through .NET in a browser:** storage to connection to storage as `Uint8Array`.
 7. **Phones** receive over Wi-Fi like all others. They give nothing by default (battery, and a page in the background stops).
