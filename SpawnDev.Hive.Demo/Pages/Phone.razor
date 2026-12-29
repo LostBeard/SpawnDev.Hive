@@ -69,7 +69,14 @@
         var peer = Convert.ToHexString(session.PeerDevicePublicKey);
         session.ReserveRange(0x600, 0x6FF);
         session.Register(Ask, SwarmRole.Worker, _ => session.SendAsync(Offer, new byte[4096]));
-        session.Register(Offer, SwarmRole.Worker, _ => { _sessions[peer] = session; Tell("sees " + peer[..8]); return Task.CompletedTask; });
+        session.Register(Offer, SwarmRole.Worker, async _ =>
+        {
+            _sessions[peer] = session;
+            Tell("sees " + peer[..8]);
+            // Both ends have to be asked: a phone behind the relay can look direct from the other side.
+            var route = await session.GetSelectedRouteAsync();
+            Tell($"route to {peer[..8]}: {route?.ToString() ?? "unknown"}");
+        });
         _ = session.Closed.ContinueWith(reason => { if (_sessions.TryRemove(new(peer, session))) Tell($"lost {peer[..8]} ({reason.Result} {session.CloseDetail})"); });
         _ = AskAsync(session);
     }

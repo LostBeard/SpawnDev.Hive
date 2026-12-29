@@ -199,7 +199,7 @@ sealed class Here : IAsyncDisposable
         {
             if (!isPhone) return;
             Volatile.Write(ref _sees, DateTimeOffset.UtcNow.UtcTicks); Log.Enqueue((DateTimeOffset.UtcNow, "sees the phone"));
-            var route = await session.GetSelectedRouteAsync(); Log.Enqueue((DateTimeOffset.UtcNow, route is null ? "no route known" : route.IsRelayed ? "through the relay" : "directly"));
+            var route = await session.GetSelectedRouteAsync(); Log.Enqueue((DateTimeOffset.UtcNow, "route: " + (route?.ToString() ?? "unknown")));   // this side's view: see the phone's own line too
         });
         _ = session.Closed.ContinueWith(reason =>
         {
