@@ -1,5 +1,5 @@
 #:sdk Microsoft.NET.Sdk.Web
-#:package SpawnDev.Hive@0.3.14
+#:package SpawnDev.Hive@0.3.15
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 // A real phone in a hive with two devices here, over the internet: how soon do the others notice that it is gone, and how soon is it back? The phone is one of
