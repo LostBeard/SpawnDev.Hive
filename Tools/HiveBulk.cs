@@ -1,5 +1,5 @@
 #:sdk Microsoft.NET.Sdk.Web
-#:package SpawnDev.Hive@0.3.17
+#:package SpawnDev.Hive@0.3.18-local.3
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 // How fast two computers of a hive give each other data over a real network, and what a short message feels of it (a chat beside a transfer).
@@ -8,10 +8,12 @@
 //   second computer:  dotnet run -c Release Tools/HiveBulk.cs b bulk.json         ends when the first one is done
 // They meet through the hub's tracker, the data goes directly: no port to open, and without a direct way there is no connection. bulk.json holds the keys of a
 // hive that exists for this measurement only: make a new one each time and delete it afterwards.
+// "receive" is the connection alone; "file-receive" is the same amount as a file through HiveMember.Files, from memory to memory: no disk and no sha256 in it.
 // Output of a: "BULK <name> <median> <unit>". ping-idle, ping-send and ping-receive are round trips of 16 bytes on the control channel: median and the slowest of 20.
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Text.Json;
+using SpawnDev.Hive.Files;
 using SpawnDev.Hive.Membership;
 using SpawnDev.RTC;
 using SpawnDev.SpawnJS.Cryptography;
@@ -55,7 +57,7 @@ foreach (var n in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.Operat
     Console.WriteLine($"network: {n.NetworkInterfaceType}, {n.Speed / 1_000_000} Mbit/s, {n.Description}");
 Console.WriteLine($"Hive {typeof(HiveMember).Assembly.GetName().Version}, Swarm {typeof(SwarmSession).Assembly.GetName().Version}, RTC {typeof(RTCPeerConnectionConfig).Assembly.GetName().Version}, {Environment.ProcessorCount} threads. Waiting for the other computer ...");
 await using var member = await HiveMember.StartAsync(crypto, new HiveMembership(me, bench.Root, bench.Id, bench.Registry, Tracker), null,
-    new HiveMemberOptions { OnSession = Meet, RtcConfig = new RTCPeerConnectionConfig { IceServers = [] } });
+    new HiveMemberOptions { OfferFile = isA ? null : (file, _) => Task.FromResult<HiveFileReader?>(new FromMemory(file.Size)), OnSession = Meet, RtcConfig = new RTCPeerConnectionConfig { IceServers = [] } });
 
 var session = await met.Task.WaitAsync(TimeSpan.FromMinutes(10));
 _ = session.Closed.ContinueWith(_ =>
@@ -83,6 +85,9 @@ try
             await PingsAsync(send ? "ping-send" : "ping-receive", transfer);
             Note(send ? "send" : "receive", size / 1e6 / await transfer);
         }
+        var file = FileAsync(size);
+        await PingsAsync("ping-file", file);
+        Note("file-receive", size / 1e6 / await file);
     }
     await session.SendAsync(End, new byte[1]);
 }
@@ -110,6 +115,16 @@ async Task<double> TransferAsync(bool send, long bytes)
     await session.SendAsync(send ? Got : Send, BitConverter.GetBytes(bytes));   // "Got" from a says how much is coming; from b that it is there
     if (send) await PourAsync(session, bytes);
     await all.Task.WaitAsync(TimeSpan.FromMinutes(5));
+    return watch.Elapsed.TotalSeconds;
+}
+
+// Seconds from the question who has the file until its last byte is here.
+async Task<double> FileAsync(long bytes)
+{
+    var watch = Stopwatch.StartNew();
+    await using var file = await member.Files.OpenAsync(new HiveFileId("sha256:" + new string('0', 64), bytes)) ?? throw new IOException("The other computer did not give the file.");
+    var buffer = new byte[Piece];
+    while (await file.ReadAsync(buffer) > 0) { }
     return watch.Elapsed.TotalSeconds;
 }
 
@@ -170,6 +185,16 @@ Task AllHereAsync(SwarmSession s)
     Interlocked.Exchange(ref received, 0);   // the next transfer begins after this one is reported
     if (isA) { Volatile.Read(ref got)?.TrySetResult(); return Task.CompletedTask; }
     return s.SendAsync(Got, new byte[8]);
+}
+
+sealed class FromMemory(long size) : HiveFileReader
+{
+    public override ValueTask<int> ReadAsync(long offset, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var n = (int)Math.Min(buffer.Length, size - offset);
+        buffer.Span[..n].Fill((byte)(offset >> 18));
+        return ValueTask.FromResult(n);
+    }
 }
 
 record Pc(byte[] Public, byte[] Private);
