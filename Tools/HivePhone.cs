@@ -10,7 +10,9 @@
 //   homeN     the home screen is in front
 //   lockN     the screen is off
 //   offlineN  the phone has no network
+//   commandN  runs the command line in HIVE_COMMAND (such as the restart of the tracker), then waits N seconds until the phone has to be there
 //   airplaneN the phone is in airplane mode (not on Galaxy S22, S25, Pixel 8, 9, OnePlus 11R: BrowserStack refuses it. And "offline" stops the page's requests only, not WebRTC.)
+// HIVE_RELAY=1: the two here connect through the tracker's TURN server only, so its restart ends every connection.
 // Credentials: BROWSERSTACK_USERNAME and BROWSERSTACK_ACCESS_KEY, of this process or of this Windows user. BROWSERSTACK_LOCAL: the program of the tunnel. None of them is ever printed.
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -48,6 +50,7 @@ const string Trace = """
     """;
 const string Tracker = "wss://hub.spawndev.com:44365/announce";
 var root = Path.GetFullPath(args[0]);
+SIPSorcery.LogFactory.Set(new RtcLog());   // before the first connection
 var steps = (args.Length > 1 ? args[1] : "join,tab10,tab60,home60,lock60,offline10,offline40,airplane40").Split(',');
 var phone = (args.Length > 2 ? args[2] : "Samsung Galaxy S25;15.0").Split(';');
 if (!File.Exists(Path.Combine(root, "index.html"))) throw new FileNotFoundException("There is no index.html in " + root);
@@ -96,6 +99,21 @@ try
         var from = DateTimeOffset.UtcNow;
         try
         {
+            if (name == "command")
+            {
+                var line = Environment.GetEnvironmentVariable("HIVE_COMMAND") ?? throw new InvalidOperationException("HIVE_COMMAND is not set.");
+                using (var process = Process.Start(new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh", [OperatingSystem.IsWindows() ? "/c" : "-c", line]))!)
+                {
+                    await process.WaitForExitAsync();
+                    if (process.ExitCode != 0) throw new InvalidOperationException("HIVE_COMMAND ended with " + process.ExitCode);
+                }
+                var done = DateTimeOffset.UtcNow;
+                Here.Trace("command done");
+                for (var i = 1; i <= seconds; i++) { await Task.Delay(1000); if (i % 30 == 0) await web.AwakeAsync("stay"); }
+                var gap = here.Any(h => h.Lost > from);
+                Say(step, gap ? (here.Max(h => h.Lost) - from).TotalSeconds : null, gap ? await BackAsync(done, 180) : 0, gap ? "" : "nobody missed it");
+                continue;
+            }
             if (name == "join")
             {
                 await web.RunAsync("const e = document.querySelector('#hive'); e.value = arguments[0]; e.dispatchEvent(new Event('change', { bubbles: true })); setTimeout(() => document.querySelector('#start').click(), 200);",
@@ -167,6 +185,7 @@ async Task TellAsync(DateTimeOffset since)
             if ((long.Parse(line[0]) - off - since.ToUnixTimeMilliseconds()) / 1000.0 is >= -1 and var at) Console.WriteLine(FormattableString.Invariant($"    {at,6:0.0}  phone: {line[1]}"));
     }
     catch (Exception ex) { Console.WriteLine("    the page does not answer: " + ex.Message); }
+    foreach (var (at, what) in Here.Traced.Where(l => l.At >= since)) Console.WriteLine(FormattableString.Invariant($"    {(at - since).TotalSeconds,6:0.0}  here  : {what}"));
     for (var i = 0; i < here.Count; i++) foreach (var (at, what) in here[i].Log.Where(l => l.At >= since)) Console.WriteLine(FormattableString.Invariant($"    {(at - since).TotalSeconds,6:0.0}  here {i}: {what}"));
 }
 
@@ -181,12 +200,19 @@ sealed class Here : IAsyncDisposable
     public DateTimeOffset Lost => new(Volatile.Read(ref _lost), TimeSpan.Zero);
     public ConcurrentQueue<(DateTimeOffset At, string What)> Log { get; } = new();
 
+    static readonly bool RelayOnly = Environment.GetEnvironmentVariable("HIVE_RELAY") == "1";
     Here(string phone) => _phone = phone;
+
+    void Note(string what) => Log.Enqueue((DateTimeOffset.UtcNow, what));
+    /// <summary>What the WebRTC library of this process says, for both devices here. Without addresses.</summary>
+    public static ConcurrentQueue<(DateTimeOffset At, string What)> Traced { get; } = new();
+    public static void Trace(string what) => Traced.Enqueue((DateTimeOffset.UtcNow, what));
 
     public static async Task<Here> StartAsync(DotNetCrypto crypto, SwarmKey key, string phone, HiveMembership membership)
     {
         var here = new Here(phone);
-        here._member = await HiveMember.StartAsync(crypto, membership, null, new HiveMemberOptions { OnSession = here.Meet, UseTrackerTurn = true });
+        here._member = await HiveMember.StartAsync(crypto, membership, null, new HiveMemberOptions { OnSession = here.Meet, UseTrackerTurn = true, RtcConfig = RelayOnly ? new RTCPeerConnectionConfig { IceTransportPolicy = "relay" } : null, OnTurnWarning = w => here.Note("relay: " + w) });
+        here._member.HandshakeFailed += f => here.Note($"connection failed: {f.Failure} {f.Detail}");
         return here;
     }
 
@@ -216,6 +242,24 @@ sealed class Here : IAsyncDisposable
     }
 
     public async ValueTask DisposeAsync() { if (_member is not null) await _member.DisposeAsync(); }
+}
+
+/// <summary>Takes what the WebRTC library here says about its connections. Addresses are cut: they are somebody's.</summary>
+sealed partial class RtcLog : ILoggerFactory, ILogger
+{
+    [System.Text.RegularExpressions.GeneratedRegex(@"\[?[0-9a-fA-F]*:[0-9a-fA-F:.]*:[0-9a-fA-F.]+\]?|\d+\.\d+\.\d+\.\d+")] private static partial System.Text.RegularExpressions.Regex Address();
+    static readonly string[] Wanted = ["connected", "failed", "timed out", "disconnected", "nominated", "DTLS", "SCTP transport", "Create Permissions", "closed", "rejected"];
+    public ILogger CreateLogger(string name) => this;
+    public void AddProvider(ILoggerProvider provider) { }
+    public void Dispose() { }
+    public IDisposable? BeginScope<T>(T state) where T : notnull => null;
+    public bool IsEnabled(LogLevel level) => level >= LogLevel.Debug;
+    public void Log<T>(LogLevel level, EventId id, T state, Exception? error, Func<T, Exception?, string> format)
+    {
+        if (level < LogLevel.Debug) return;
+        var text = format(state, error);
+        if (level >= LogLevel.Warning || Wanted.Any(w => text.Contains(w, StringComparison.OrdinalIgnoreCase))) Here.Trace(Address().Replace(text, "ADDRESS"));
+    }
 }
 
 static class Secret
