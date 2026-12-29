@@ -14,14 +14,14 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<PackageReleaseNotes>v0.3.16: security (desktop): a TURN server that ends its TCP connection, or many empty UDP packets, can no longer end the process with a stack overflow (SpawnDev.RTC 2.5.27). Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.17: an iPhone connects without waiting 25 seconds first, and devices find each other again within seconds after the tracker was away (SpawnDev.Swarm 0.3.25). Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 		<PackageIcon>icon-128.png</PackageIcon>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.3.24" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.3.25-local.1" />
 	</ItemGroup>
 
 	<ItemGroup>

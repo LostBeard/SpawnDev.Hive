@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.17 (not released)
+
+SpawnDev.Swarm 0.3.24 -> 0.3.25, with SpawnDev.RTC 2.5.28:
+
+- **An iPhone connects without waiting 25 seconds first.** It needed 26 or 51 seconds.
+- **Devices find each other again within seconds after the tracker was away,** as at a restart of the hub. It could take two minutes.
+
 ## 0.3.16 (2026-12-28)
 
 SpawnDev.Swarm 0.3.23 -> 0.3.24, with SpawnDev.RTC 2.5.27:
