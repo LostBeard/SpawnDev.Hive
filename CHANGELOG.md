@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.19 (2026-12-31)
+
+SpawnDev.Swarm 0.3.26 -> 0.3.27, with SpawnDev.RTC 2.5.30:
+
+- **A desktop device on a busy PC, as while it loads a model, could be connected to another one and still not see it in the hive.**
+
 ## 0.3.18 (2026-12-31)
 
 - **A device that refuses a load because the model it should drop is in use at that moment gets the load again once it is idle.** It was left out for 30 seconds,
