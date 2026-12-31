@@ -1,5 +1,5 @@
 #:sdk Microsoft.NET.Sdk.Web
-#:package SpawnDev.Hive@0.3.18-local.5
+#:package SpawnDev.Hive@0.3.18
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 // How fast two computers of a hive give each other data over a real network, and what a short message feels of it (a chat beside a transfer).

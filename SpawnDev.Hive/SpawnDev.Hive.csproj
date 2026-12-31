@@ -6,7 +6,7 @@
 		<Nullable>enable</Nullable>
 		<!-- A published app keeps only what it uses of this library. Sets IsTrimmable and turns on the trim and AOT warnings. -->
 		<IsAotCompatible>true</IsAotCompatible>
-		<Version>0.3.18-local.5</Version>
+		<Version>0.3.18</Version>
 		<PackageId>SpawnDev.Hive</PackageId>
 		<Authors>LostBeard</Authors>
 		<Description>A model-level hive of trusted devices on SpawnDev.Swarm: skills, capability adverts, a placement planner and a router. Browser and desktop .NET.</Description>
@@ -14,14 +14,14 @@
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Hive</RepositoryUrl>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-		<PackageReleaseNotes>v0.3.17: an iPhone connects without waiting 25 seconds first, and devices find each other again within seconds after the tracker was away (SpawnDev.Swarm 0.3.25). Full history: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>v0.3.18: devices of a hive can give each other files, such as models; HiveNode.GetRoutesAsync tells how each device is reached; devices find each other faster (SpawnDev.Swarm 0.3.26). Full history: CHANGELOG.md.</PackageReleaseNotes>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 		<PackageIcon>icon-128.png</PackageIcon>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<!-- PackageReference only: Hive consumes Swarm as its users do. -->
-		<PackageReference Include="SpawnDev.Swarm" Version="0.3.26-local.4" />
+		<PackageReference Include="SpawnDev.Swarm" Version="0.3.26" />
 	</ItemGroup>
 
 	<ItemGroup>

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.18 (not released)
+## 0.3.18 (2026-12-31)
 
 - **A device that refuses a load because the model it should drop is in use at that moment gets the load again once it is idle.** It was left out for 30 seconds,
   got its old model back, and another device dropped its own instead.
