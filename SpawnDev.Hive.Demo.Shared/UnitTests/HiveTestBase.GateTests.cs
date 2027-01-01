@@ -87,7 +87,10 @@ namespace SpawnDev.Hive.Demo.Shared.UnitTests
 
         private async Task LinkAsync(Gate g, GateMember x, GateMember y)
         {
-            var link = await SwarmLink.ConnectAsync(Crypto, x.Key, x.Verifier, y.Key, y.Verifier);
+            // A session closes after 6 s of silence. A connector then connects again; here nobody does, and the device would be missing for the rest of the test. On a computer
+            // whose processors were all taken for 15 s at a time (2027-01-01, somebody else's builds) that happened while the devices were still being connected.
+            var link = await SwarmLink.ConnectAsync(Crypto, x.Key, x.Verifier, y.Key, y.Verifier,
+                e => new SwarmSession(e.PeerDevicePublicKey, e.Verifier, e.Control, e.Bulk) { PeerVersion = e.PeerVersion, MissedBeatsBeforeClose = 60 });
             x.Links.Add(link); y.Links.Add(link);
             WireEnd(g, x, link.A); WireEnd(g, y, link.B);
             link.A.Start(); link.B.Start();
