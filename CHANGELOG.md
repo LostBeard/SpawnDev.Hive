@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.20 (2026-12-31)
+
+SpawnDev.Swarm 0.3.27 -> 0.3.28, with SpawnDev.RTC 2.5.31:
+
+- **In Safari and on iPhones, devices now and then did not connect,** when several connections were made at the same moment.
+- **A device on an iPhone that left could stay in the hive for the others for a while.**
+
 ## 0.3.19 (2026-12-31)
 
 SpawnDev.Swarm 0.3.26 -> 0.3.27, with SpawnDev.RTC 2.5.30:
