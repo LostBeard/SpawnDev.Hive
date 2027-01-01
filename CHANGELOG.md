@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.21 (not released)
+
+SpawnDev.Swarm 0.3.28 -> 0.3.29, with SpawnDev.RTC 2.5.32:
+
+- **Devices that started at the same moment often needed 5 s more to find each other,** and now and then up to 18 s.
+
 ## 0.3.20 (2026-12-31)
 
 SpawnDev.Swarm 0.3.27 -> 0.3.28, with SpawnDev.RTC 2.5.31:
